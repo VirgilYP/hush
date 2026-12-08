@@ -331,3 +331,17 @@ CLI RTT 新增 `--auto-rtt` 和 `--poll-ms N`。显式 `--rtt-address` 优先于
 ### Aria 单一设备选择（GUI 0.5.7）
 
 Aria 模式只在顶部保留一个设备选择框，列出各探针的 SN 与 CDC 串口路径。选择一次即同时绑定 UART 串口与 RTT 探针身份；切换 UART/RTT 时仍使用同一探针。顶部刷新按钮扫描全部 Aria。下方只保留 UART/RTT 模式与状态。选择设备或点击模式即自动切换探针引脚并读回确认；失败时显示错误，可再次点击同一模式重试。启动与刷新列表只读取状态，选择 RTT 不会自动连接目标。普通 UART 模式仍直接列出串口，配置与 Aria 独立；已有连接时禁止更换设备。
+
+在 `~/.config/aria/probes.toml` 按完整 USB 序列号配置编号。刷新设备列表即可应用修改。
+
+```toml
+version = 1
+
+[probes]
+"ARIA-000000000000001A" = "27a"
+"ARIA-000000000000001B" = { label = "27b", note = "B 工位" }
+```
+
+设置 `ARIA_PROBES_FILE` 后，Hush 只读该变量指定的 TOML。未设置变量且默认 TOML 不存在时，
+才读取 `~/.codex/AGENTS.md` 的 `## 本机 ARIA Probe 代号` 表。TOML 无法读取、格式有误或探针无编号时，
+界面仍显示原有硬件信息。UART、Aria、RTT 界面和 CLI 共用该配置。

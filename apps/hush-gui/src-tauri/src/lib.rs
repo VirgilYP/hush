@@ -1,5 +1,6 @@
 mod aria;
 use hidapi::{HidApi, HidDevice};
+use hush::probe_labels::{ProbeLabels, ARIA_PID, ARIA_VID};
 use hush::rtt::{self, RttConfig, RttEvent, RttSession, RttStatus};
 use hush::{
     encode_payload, list_serial_ports, LineEnding, PayloadMode, PortInfo, SerialSession,
@@ -56,6 +57,10 @@ enum SerialUiEvent {
 struct ConnectionInfo {
     transport: Transport,
     display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_label: Option<String>,
     detail: String,
     log_path: String,
 }
@@ -636,7 +641,7 @@ async fn connect_serial(
     let serial_store = state.serial_session.clone();
     let rtt_store = state.rtt_session.clone();
     let aria_lock = state.aria_uart_lock.clone();
-    let log_path = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let (log_path, probe_serial) = tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation.lock().map_err(|_| "connection lock poisoned")?;
         if serial_store
             .lock()
@@ -645,7 +650,7 @@ async fn connect_serial(
         {
             return Err("Serial already connected".into());
         }
-        let reservation = if let Some(serial) = aria_serial {
+        let (reservation, probe_serial) = if let Some(serial) = aria_serial {
             if rtt_store.lock().map_err(|_| "RTT lock poisoned")?.is_some() {
                 return Err("Disconnect RTT before selecting Aria UART".into());
             }
@@ -659,13 +664,14 @@ async fn connect_serial(
             }
             let (lock, _) = rtt::reserve_probe(&probe.selector)?;
             aria::set_mode(&probe, "uart")?;
-            Some(lock)
+            (Some(lock), Some(probe.serial))
         } else {
             let port = list_serial_ports()
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .find(|p| p.port_name == settings.port_name);
-            if let Some(port) = port.filter(|p| p.vid == Some(0x1acc) && p.pid == Some(0x1a76)) {
+            if let Some(port) = port.filter(|p| p.vid == Some(ARIA_VID) && p.pid == Some(ARIA_PID))
+            {
                 let serial = port
                     .serial_number
                     .ok_or("Aria serial identity is unavailable")?;
@@ -674,9 +680,9 @@ async fn connect_serial(
                 if aria::status(&serial)?.mode != "uart" {
                     return Err("Select Aria mode to switch the probe to UART first".into());
                 }
-                Some(lock)
+                (Some(lock), Some(probe.serial))
             } else {
-                None
+                (None, None)
             }
         };
         let session = SerialSession::open(&settings, None, event_tx).map_err(|e| e.to_string())?;
@@ -685,15 +691,20 @@ async fn connect_serial(
             .map_err(|_| "Aria ownership lock poisoned")? = reservation;
         let log_path = session.log_path().to_string_lossy().to_string();
         *serial_store.lock().map_err(|_| "serial lock poisoned")? = Some(session);
-        Ok(log_path)
+        Ok::<_, String>((log_path, probe_serial))
     })
     .await
     .map_err(|error| format!("serial open task failed: {error}"))?
     .map_err(|error| error.to_string())?;
+    let probe_label = probe_serial
+        .as_deref()
+        .and_then(|serial| ProbeLabels::load().for_serial(serial).map(str::to_owned));
     let info = ConnectionInfo {
         transport: Transport::Uart,
-        display_name: connected_port_name.clone(),
         detail: format!("{connected_port_name} · {connected_baud_rate} baud · 8-N-1"),
+        display_name: connected_port_name,
+        probe_label,
+        probe_serial,
         log_path,
     };
 
@@ -792,6 +803,8 @@ async fn connect_hid(
     let info = ConnectionInfo {
         transport: Transport::Hid,
         display_name: selected.display_name.clone(),
+        probe_serial: None,
+        probe_label: None,
         detail: format!(
             "{} · report ID {} · {}-byte commands",
             selected.display_name, DM30_HID_REPORT_ID, DM30_HID_PAYLOAD_SIZE
@@ -981,7 +994,7 @@ async fn connect_rtt(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let status = session.status();
+    let status = session.display_status();
     std::thread::spawn(move || {
         let mut cursor = 0;
         loop {
@@ -1032,7 +1045,7 @@ async fn pause_rtt(state: State<'_, AppState>) -> Result<RttStatus, String> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    Ok(session.status())
+    Ok(session.display_status())
 }
 
 #[tauri::command]
@@ -1044,12 +1057,13 @@ fn resume_rtt(state: State<'_, AppState>) -> Result<RttStatus, String> {
         .clone()
         .ok_or_else(|| "RTT not connected".to_string())?;
     session.resume()?;
-    Ok(session.status())
+    Ok(session.display_status())
 }
 
 #[tauri::command]
 fn rtt_status(state: State<'_, AppState>) -> Option<RttStatus> {
-    state.rtt_session.lock().ok()?.as_ref().map(|s| s.status())
+    let session = state.rtt_session.lock().ok()?.clone()?;
+    Some(session.display_status())
 }
 
 #[tauri::command]

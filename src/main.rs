@@ -1,4 +1,7 @@
-use hush::{open_serial_port, FlowControlSetting, ParitySetting, SerialSettings};
+use hush::probe_labels::ProbeLabels;
+use hush::{
+    aria_serial_for_port, open_serial_port, FlowControlSetting, ParitySetting, SerialSettings,
+};
 use serialport::SerialPort;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -8,6 +11,8 @@ use std::mem;
 use std::os::fd::AsRawFd;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
@@ -829,6 +834,10 @@ fn run_monitor(config: MonitorConfig) -> io::Result<()> {
     let mut stream = UnixStream::connect(&config.socket_path)?;
 
     eprintln!("monitoring: {}", config.socket_path);
+    #[cfg(unix)]
+    if let Some(display) = monitor_probe_display(&config.socket_path, &ProbeLabels::load()) {
+        eprintln!("probe: {display}");
+    }
     if config.read_only {
         eprintln!("mode: read-only");
         stream_to_stdout(&mut stream)?;
@@ -882,11 +891,84 @@ fn run_sessions() -> io::Result<()> {
     }
 
     println!("active hush monitor sessions:");
+    #[cfg(unix)]
+    let labels = ProbeLabels::load();
     for (name, socket_path) in sessions {
+        #[cfg(unix)]
+        if let Some(display) = monitor_probe_display(&socket_path, &labels) {
+            println!("  {name}\t{socket_path}\t{display}");
+            continue;
+        }
         println!("  {name}\t{socket_path}");
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn monitor_probe_path(socket_path: &str) -> io::Result<(PathBuf, u32)> {
+    let socket = fs::symlink_metadata(socket_path)?;
+    if !socket.file_type().is_socket() {
+        return Err(io::Error::other("monitor path is not a socket"));
+    }
+    // Bind metadata to this socket instance, even if a different session reuses the name.
+    let identity = PathBuf::from(format!(
+        "{socket_path}.probe-{}-{}-{}-{}",
+        socket.dev(),
+        socket.ino(),
+        socket.ctime(),
+        socket.ctime_nsec()
+    ));
+    Ok((identity, socket.uid()))
+}
+
+#[cfg(unix)]
+struct MonitorProbeFile(PathBuf);
+
+#[cfg(unix)]
+impl MonitorProbeFile {
+    fn write(socket_path: &str, serial: &str, port: &str) -> io::Result<Self> {
+        let (path, _) = monitor_probe_path(socket_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let metadata = Self(path);
+        writeln!(file, "{serial}\n{port}")?;
+        Ok(metadata)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MonitorProbeFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn monitor_probe_display(socket_path: &str, labels: &ProbeLabels) -> Option<String> {
+    let (path, owner) = monitor_probe_path(socket_path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != owner {
+        return None;
+    }
+    let mut data = String::new();
+    file.take(1024).read_to_string(&mut data).ok()?;
+    let mut lines = data.lines();
+    let serial = lines.next()?;
+    let label = labels.for_serial(serial)?;
+    let port = lines.next()?;
+    if port.is_empty() || port.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("{label} · {serial} · {port}"))
 }
 
 #[cfg(unix)]
@@ -989,7 +1071,16 @@ fn run_session(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut writer = open_serial(&config)?;
     let reader = writer.try_clone()?;
 
-    eprintln!("connected: {} @ {} baud", config.device, config.baud);
+    let serial = aria_serial_for_port(&config.device);
+    let labels = ProbeLabels::load();
+    let display = match serial
+        .as_deref()
+        .and_then(|serial| labels.for_serial(serial).map(|label| (label, serial)))
+    {
+        Some((label, serial)) => format!("{label} · {serial} · {}", config.device),
+        None => config.device.clone(),
+    };
+    eprintln!("connected: {display} @ {} baud", config.baud);
     eprintln!("log: {}", config.log_path);
     eprintln!("monitor: hush monitor {}", config.monitor_name);
     eprintln!("monitor socket: {}", config.monitor_socket_path);
@@ -1022,6 +1113,10 @@ fn run_session(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         monitor,
         input_tx.clone(),
     )?;
+    #[cfg(unix)]
+    let _probe_file = serial.as_deref().and_then(|serial| {
+        MonitorProbeFile::write(&config.monitor_socket_path, serial, &config.device).ok()
+    });
 
     let _tty = TtyGuard::enter_raw()?;
     spawn_stdin_reader(input_tx);
@@ -1222,7 +1317,12 @@ fn run_rtt_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 allow_borrow: !args.iter().any(|a| a == "--deny-borrow"),
             };
             let session = RttSession::start(config).map_err(io::Error::other)?;
-            eprintln!("RTT session: {}", session.status().socket_path);
+            let status = session.display_status();
+            if let Some(label) = &status.probe_label {
+                eprintln!("RTT session: {label} · {} · {}", status.probe, status.socket_path);
+            } else {
+                eprintln!("RTT session: {}", status.socket_path);
+            }
             let mut seq = 0;
             loop {
                 let (events, stopped) = session.events_since(seq, Duration::from_secs(1));
@@ -1367,6 +1467,30 @@ fn run_interactive_monitor(mut stream: UnixStream) -> io::Result<InteractiveMoni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn uart_monitor_metadata_does_not_follow_a_reused_socket_name() {
+        let dir =
+            hush::runtime_directory().join(format!("hush-monitor-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let socket = dir.join("monitor.sock");
+        let socket_path = socket.to_str().unwrap();
+        let first = UnixListener::bind(&socket).unwrap();
+        let identity =
+            MonitorProbeFile::write(socket_path, "ARIA-000000000000001A", "/dev/cu.test").unwrap();
+        assert_eq!(
+            fs::read_to_string(&identity.0).unwrap(),
+            "ARIA-000000000000001A\n/dev/cu.test\n"
+        );
+        fs::remove_file(&socket).unwrap();
+        let second = UnixListener::bind(&socket).unwrap();
+        assert_ne!(monitor_probe_path(socket_path).unwrap().0, identity.0);
+        drop(identity);
+        drop((first, second));
+        fs::remove_file(socket).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn parses_up_and_down_arrow_sequences() {

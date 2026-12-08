@@ -22,14 +22,28 @@ const dist = path.resolve(__dirname, '../dist');
       const port = (serial, portName) => ({ portName, displayName: `ARIA CMSIS-DAP — ${portName}`, kind: 'usb', vid: 0x1acc, pid: 0x1a76, serialNumber: serial });
       const ports = [port(old, '/dev/cu.usbmodem1302'), port(fresh, '/dev/cu.usbmodem11302')];
       const probes = ports.map(p => ({ serial: p.serialNumber, displayName: `Aria · ${p.serialNumber}`, selector: `1acc:1a76-0:${p.serialNumber}`, ports: [p] }));
+      window.probeLabel = '27a';
       window.mockCalls = []; window.probeScans = 0; window.mockModes = {}; window.failSwitch = false; window.delaySwitch = false;
       window.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: async (command, args) => {
         window.mockCalls.push({ command, args });
         if (command === 'plugin:app|version') return '0.5.6';
         if (command === 'load_app_config') return { version: 2, consoleMode: 'aria', commandBankName: 'Test', transport: 'uart', serial: { portName: '/ordinary', baudRate: 115200, lineEnding: 'cr' }, hid: { path: '' }, rtt: {}, aria: { serial: fresh, mode: 'uart', uart: { portName: '/dev/cu.usbmodem11302', baudRate: 3000000, lineEnding: 'cr' }, rtt: {} }, ui: { terminalDark: true, splitPercent: 64, dm30GainMid: 8, dm30GainDb: 0, dm30AlgorithmMid: 1 }, slots: [{ id: 'help', name: 'Help', mode: 'text', value: 'help' }] };
-        if (command === 'serial_ports') return [...ports, { portName: '/ordinary', displayName: 'Other UART', kind: 'unknown' }];
-        if (command === 'aria_probes') { window.probeScans++; return probes; }
-        if (command === 'rtt_probes') return probes.map(p => ({ selector: p.selector, displayName: p.displayName }));
+        if (command === 'serial_ports') return [
+          ...ports.map(p => p.serialNumber === fresh
+            ? { ...p, probeLabel: window.probeLabel, displayName: `${window.probeLabel} · ${p.serialNumber} · ${p.displayName}` }
+            : p),
+          { portName: '/ordinary', displayName: 'Other UART', kind: 'unknown' },
+        ];
+        if (command === 'aria_probes') {
+          window.probeScans++;
+          return probes.map(p => p.serial === fresh
+            ? { ...p, probeLabel: window.probeLabel, displayName: `${window.probeLabel} · ${p.displayName}` }
+            : p);
+        }
+        if (command === 'rtt_probes') return probes.map(p => ({
+          selector: p.selector,
+          displayName: p.serial === fresh ? `${window.probeLabel} · ${p.displayName}` : p.displayName,
+        }));
         if (command === 'aria_set_mode') {
           if (window.delaySwitch) await new Promise(resolve => { window.finishSwitch = resolve; });
           if (window.failSwitch) throw new Error('Probe owned by another session');
@@ -42,7 +56,10 @@ const dist = path.resolve(__dirname, '../dist');
           return status;
         }
         if (command === 'save_app_config') return;
-        if (command === 'connect_serial') return { transport: 'uart', displayName: args.settings.portName, detail: 'Mock only', logPath: '/tmp/mock-only' };
+        if (command === 'connect_serial') {
+          const identity = args.ariaSerial === fresh ? { probeSerial: fresh, probeLabel: window.probeLabel } : {};
+          return { transport: 'uart', displayName: args.settings.portName, detail: args.settings.portName, logPath: '/tmp/mock-only', ...identity };
+        }
         if (command === 'disconnect_serial') return;
         throw new Error(`Unexpected mock IPC: ${command}`);
       }};
@@ -53,7 +70,8 @@ const dist = path.resolve(__dirname, '../dist');
     assert.equal(await page.locator('#aria-probe').count(), 0, 'only one Aria identity selector');
     assert.equal(await select.locator('option').count(), 3, 'placeholder plus both probes');
     assert.equal(await select.inputValue(), 'ARIA-353CE9E682491808');
-    assert.match(await select.locator('option:checked').textContent(), /usbmodem11302/);
+    assert.match(await select.locator('option:checked').textContent(), /^27a · Aria · ARIA-353CE9E682491808 · \/dev\/cu\.usbmodem11302$/);
+    assert.match(await page.locator('#aria-status').textContent(), /^27a · Probe SWD/);
     await select.selectOption('ARIA-DAP-TEMPLATE-01');
     await page.waitForFunction(() => document.querySelector('#aria-status').textContent.includes('0x107'));
     await page.locator('#connect-button').click();
@@ -64,14 +82,25 @@ const dist = path.resolve(__dirname, '../dist');
     assert.equal(await select.isDisabled(), true, 'no device switch during a session');
     await page.locator('#connect-button').click();
     await select.selectOption('ARIA-353CE9E682491808');
+    await page.waitForFunction(() => document.querySelector('#aria-status').textContent.includes('27a · Probe UART'));
+    await page.locator('#connect-button').click();
+    await page.waitForFunction(() => document.querySelector('#connection-status').textContent.includes('Connected · 27a'));
+    assert.match(await page.locator('#port-detail').textContent(), /^27a · ARIA-353CE9E682491808 · \/dev\/cu\.usbmodem11302$/);
+    await page.evaluate(() => { window.probeLabel = '27A'; });
+    await page.locator('#refresh-ports').click();
+    await page.waitForFunction(() => document.querySelector('#connection-status').textContent.includes('Connected · 27A'));
+    await page.locator('#connect-button').click();
     await page.locator('#aria-rtt').click();
     await page.waitForFunction(() => document.querySelector('#aria-status').textContent.includes('Probe SWD'));
     assert.equal(await select.isVisible(), true, 'same picker visible in Aria RTT');
     assert.equal(await select.inputValue(), 'ARIA-353CE9E682491808');
     const scans = await page.evaluate(() => window.probeScans);
+    await page.evaluate(() => { window.probeLabel = '27a'; });
     await page.locator('#refresh-ports').click();
     await page.waitForFunction(n => window.probeScans > n, scans);
     assert.equal(await select.inputValue(), 'ARIA-353CE9E682491808');
+    assert.match(await select.locator('option:checked').textContent(), /^27a · Aria/);
+    assert.match(await page.locator('#aria-status').textContent(), /^27a · Probe SWD/);
     assert.equal(await page.locator('#rtt-probe').inputValue(), '1acc:1a76-0:ARIA-353CE9E682491808');
     assert.equal(await page.locator('#aria-apply-mode').count(), 0, 'no separate apply button');
     const switches = await page.evaluate(() => window.mockCalls.filter(c => c.command === 'aria_set_mode').map(c => c.args));
@@ -81,7 +110,7 @@ const dist = path.resolve(__dirname, '../dist');
     await page.evaluate(() => { window.failSwitch = true; });
     await page.locator('#aria-uart').click();
     await page.waitForFunction(() => document.body.textContent.includes('Aria switch failed:'));
-    assert.equal(await page.locator('#aria-status').textContent(), 'Probe state unknown');
+    assert.equal(await page.locator('#aria-status').textContent(), '27a · Probe state unknown');
     await page.evaluate(() => { window.failSwitch = false; window.delaySwitch = true; });
     await page.locator('#aria-uart').click();
     await page.waitForFunction(() => !!window.finishSwitch);
@@ -106,6 +135,7 @@ const dist = path.resolve(__dirname, '../dist');
     await page.waitForFunction(() => document.querySelector('#device-field-label').textContent === 'Port');
     assert.equal(await select.locator('option').count(), 4, 'ordinary UART retains all ports');
     assert.equal(await select.inputValue(), '/ordinary', 'separate UART config preserved');
+    assert.match(await select.locator('option[value="/dev/cu.usbmodem11302"]').textContent(), /^27a · ARIA-353CE9E682491808/);
     assert.deepEqual(errors, []);
     console.log('PASS: one Aria selector; both probes; exact SN/port binding; RTT continuity; automatic mode switch/readback; failure/retry; switch/session guards; refresh; ordinary UART isolation');
   } finally { if (browser) await browser.close(); await new Promise(resolve => server.close(resolve)); }

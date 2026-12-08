@@ -19,7 +19,7 @@ repo = Path(__file__).resolve().parents[1]
 runtime = Path('/tmp') / f'hush-rtt-{os.geteuid()}'
 runtime.mkdir(mode=0o700, exist_ok=True)
 
-def exchange(arguments, response=None, events=None):
+def exchange(arguments, response=None, events=None, env=None):
     name = 'cli-test-' + uuid.uuid4().hex
     address = runtime / (name + '.sock')
     received, errors = [], []
@@ -40,7 +40,7 @@ def exchange(arguments, response=None, events=None):
         thread = threading.Thread(target=serve)
         thread.start()
         try:
-            result = subprocess.run([str(binary), 'rtt', arguments[0], name, *arguments[1:]], capture_output=True, text=True, timeout=6)
+            result = subprocess.run([str(binary), 'rtt', arguments[0], name, *arguments[1:]], capture_output=True, text=True, timeout=6, env=env)
             thread.join(6)
             assert not thread.is_alive()
             assert not errors, errors
@@ -75,6 +75,23 @@ assert request['op'] == 'observe' and request['channel'] == 0 and request['since
 assert [json.loads(line) for line in result.stdout.splitlines()] == payload
 
 with tempfile.TemporaryDirectory() as temporary:
+    labels = Path(temporary) / 'probes.toml'
+    env = {**os.environ, 'ARIA_PROBES_FILE': str(labels)}
+    selector = '1acc:1a76-0:ARIA-000000000000001A'
+    status = {'ok': True, 'status': {'probe': selector, 'state': 'live'}}
+    for label in ('27a', '27A', None):
+        if label is None:
+            labels.unlink()
+        else:
+            labels.write_text(f'version = 1\n\n[probes]\n"ARIA-000000000000001A" = "{label}"\n')
+        result, request = exchange(['status'], response=status, env=env)
+        assert result.returncode == 0, result.stderr
+        assert request == {'op': 'status'}
+        expected = {'probe': selector, 'state': 'live'}
+        if label is not None:
+            expected['probeLabel'] = label
+        assert json.loads(result.stdout) == {'ok': True, 'status': expected}
+
     prefix = Path(temporary) / 'bin'
     prefix.mkdir()
     legacy = prefix / 'hush'
@@ -86,4 +103,4 @@ with tempfile.TemporaryDirectory() as temporary:
         assert json.loads(result.stdout) == ['--tx-delay-ms', '5', '--session', 'keep']
         result = subprocess.run([str(prefix / 'hush'), 'rtt', 'help'], capture_output=True, text=True, check=True)
         assert 'send: SESSION' in result.stdout + result.stderr
-print('PASS: RTT CLI text/UTF-8/newline/HEX RPC, explicit channel and identity, nonzero partial errors, invalid arguments, observation events, repeated installer preserving legacy UART flags. Fake sockets only; no hardware accessed.')
+print('PASS: RTT CLI text/UTF-8/newline/HEX RPC, explicit channel and identity, nonzero partial errors, invalid arguments, observation events, probe label refresh and fallback, repeated installer preserving legacy UART flags. Fake sockets only; no hardware accessed.')

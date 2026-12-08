@@ -1,4 +1,5 @@
 //! One RTT probe owner with local, read-only subscribers and explicit probe loans.
+use crate::probe_labels::{with_label, ProbeLabels};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use probe_rs::config::Registry;
 use probe_rs::probe::{list::Lister, WireProtocol};
@@ -85,6 +86,10 @@ pub struct ProbeInfo {
 }
 
 pub fn list_probes() -> Vec<ProbeInfo> {
+    list_probes_with_labels(&ProbeLabels::load())
+}
+
+pub fn list_probes_with_labels(labels: &ProbeLabels) -> Vec<ProbeInfo> {
     Lister::new()
         .list_all()
         .into_iter()
@@ -100,7 +105,10 @@ pub fn list_probes() -> Vec<ProbeInfo> {
                     "{:04x}:{:04x}{interface}{serial}",
                     p.vendor_id, p.product_id
                 ),
-                display_name: p.to_string(),
+                display_name: with_label(
+                    labels.for_usb(p.vendor_id, p.product_id, p.serial_number.as_deref()),
+                    p.to_string(),
+                ),
             }
         })
         .collect()
@@ -148,6 +156,8 @@ pub struct RttStatus {
     pub instance_id: String,
     pub session_name: String,
     pub probe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_label: Option<String>,
     pub state: String,
     pub desired: bool,
     pub borrower: Option<String>,
@@ -369,6 +379,7 @@ impl RttSession {
             instance_id: Uuid::new_v4().to_string(),
             session_name: config.session_name.clone(),
             probe: config.probe.clone(),
+            probe_label: None,
             state: "attaching".into(),
             desired: true,
             borrower: None,
@@ -415,6 +426,14 @@ impl RttSession {
 
     pub fn status(&self) -> RttStatus {
         self.shared.state.lock().unwrap().status.clone()
+    }
+
+    pub fn display_status(&self) -> RttStatus {
+        let mut status = self.status();
+        status.probe_label = ProbeLabels::load()
+            .for_selector(&status.probe)
+            .map(str::to_owned);
+        status
     }
     pub fn events_since(&self, after: u64, wait: Duration) -> (Vec<RttEvent>, bool) {
         self.shared.read_since(after, wait)
@@ -1196,13 +1215,21 @@ pub fn request(name: &str, value: Value) -> Result<Value, String> {
     BufReader::new(stream)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    let result: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let mut result: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
     if result["ok"] == false {
         Err(result["error"]
             .as_str()
             .unwrap_or("RTT request failed")
             .into())
     } else {
+        if value["op"] == "status" {
+            if let Some(label) = result["status"]["probe"]
+                .as_str()
+                .and_then(|probe| ProbeLabels::load().for_selector(probe).map(str::to_owned))
+            {
+                result["status"]["probeLabel"] = label.into();
+            }
+        }
         Ok(result)
     }
 }
@@ -1336,6 +1363,7 @@ mod tests {
             instance_id: "test-instance".into(),
             session_name: "test".into(),
             probe: "fake".into(),
+            probe_label: None,
             state: "live".into(),
             desired: true,
             borrower: None,

@@ -1,17 +1,17 @@
 //! Native Aria control HID. This changes probe pins only, never target routing.
 use hidapi::{HidApi, HidDevice};
-use hush::{list_serial_ports, PortInfo};
+use hush::probe_labels::{with_label, ProbeLabels, ARIA_PID as PID, ARIA_VID as VID};
+use hush::{list_serial_ports_with_labels, PortInfo};
 use serde::Serialize;
 use std::process::Command;
-
-const VID: u16 = 0x1acc;
-const PID: u16 = 0x1a76;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AriaProbe {
     pub serial: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_label: Option<String>,
     pub selector: String,
     pub ports: Vec<PortInfo>,
 }
@@ -29,8 +29,9 @@ pub struct AriaStatus {
 
 pub fn list() -> Result<Vec<AriaProbe>, String> {
     let api = HidApi::new().map_err(|e| e.to_string())?;
-    let ports = list_serial_ports().map_err(|e| e.to_string())?;
-    let probes = hush::rtt::list_probes();
+    let labels = ProbeLabels::load();
+    let ports = list_serial_ports_with_labels(&labels).map_err(|e| e.to_string())?;
+    let probes = hush::rtt::list_probes_with_labels(&labels);
     let mut result = Vec::new();
     for device in api.device_list().filter(|d| {
         d.vendor_id() == VID && d.product_id() == PID && d.usage_page() == 0xffa1 && d.usage() == 1
@@ -53,9 +54,11 @@ pub fn list() -> Result<Vec<AriaProbe>, String> {
                 "Duplicate Aria serial {serial}; identity is ambiguous"
             ));
         }
+        let label = labels.for_serial(serial);
         result.push(AriaProbe {
             serial: serial.into(),
-            display_name: format!("Aria · {serial}"),
+            display_name: with_label(label, format!("Aria · {serial}")),
+            probe_label: label.map(str::to_owned),
             selector: selectors[0].selector.clone(),
             ports: ports
                 .iter()

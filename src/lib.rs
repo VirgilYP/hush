@@ -1,3 +1,4 @@
+use crate::probe_labels::ProbeLabels;
 use serde::{Deserialize, Serialize};
 use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 use std::fs::{self, OpenOptions};
@@ -11,6 +12,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+pub mod probe_labels;
 
 #[cfg(unix)]
 pub mod rtt;
@@ -111,6 +114,8 @@ pub struct PortInfo {
     pub port_name: String,
     pub kind: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_label: Option<String>,
     pub vid: Option<u16>,
     pub pid: Option<u16>,
     pub serial_number: Option<String>,
@@ -266,6 +271,12 @@ pub fn open_serial_port(
 }
 
 pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
+    list_serial_ports_with_labels(&ProbeLabels::load())
+}
+
+pub fn list_serial_ports_with_labels(
+    labels: &ProbeLabels,
+) -> Result<Vec<PortInfo>, serialport::Error> {
     let available = serialport::available_ports()?;
     #[cfg(target_os = "macos")]
     let available = available
@@ -283,8 +294,18 @@ pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
                     .clone()
                     .or_else(|| manufacturer.clone())
                     .unwrap_or_else(|| "USB serial".to_string());
+                let probe_label = labels
+                    .for_usb(usb.vid, usb.pid, usb.serial_number.as_deref())
+                    .map(str::to_owned);
+                let display_name = match (&probe_label, &usb.serial_number) {
+                    (Some(label), Some(serial)) => {
+                        format!("{label} · {detail} · {serial} — {}", port.port_name)
+                    }
+                    _ => format!("{detail} — {}", port.port_name),
+                };
                 PortInfo {
-                    display_name: format!("{detail} — {}", port.port_name),
+                    display_name,
+                    probe_label,
                     port_name: port.port_name,
                     kind: "usb".to_string(),
                     vid: Some(usb.vid),
@@ -298,6 +319,7 @@ pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
                 display_name: format!("Bluetooth — {}", port.port_name),
                 port_name: port.port_name,
                 kind: "bluetooth".to_string(),
+                probe_label: None,
                 vid: None,
                 pid: None,
                 serial_number: None,
@@ -308,6 +330,7 @@ pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
                 display_name: format!("PCI serial — {}", port.port_name),
                 port_name: port.port_name,
                 kind: "pci".to_string(),
+                probe_label: None,
                 vid: None,
                 pid: None,
                 serial_number: None,
@@ -318,6 +341,7 @@ pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
                 display_name: port.port_name.clone(),
                 port_name: port.port_name,
                 kind: "unknown".to_string(),
+                probe_label: None,
                 vid: None,
                 pid: None,
                 serial_number: None,
@@ -328,6 +352,18 @@ pub fn list_serial_ports() -> Result<Vec<PortInfo>, serialport::Error> {
         .collect::<Vec<_>>();
     ports.sort_by(|left, right| left.port_name.cmp(&right.port_name));
     Ok(ports)
+}
+
+pub fn aria_serial_for_port(port_name: &str) -> Option<String> {
+    use probe_labels::{ARIA_PID, ARIA_VID};
+    let port_name = preferred_serial_port_name(port_name);
+    list_serial_ports_with_labels(&ProbeLabels::default())
+        .ok()?
+        .into_iter()
+        .find(|port| {
+            port.port_name == port_name && port.vid == Some(ARIA_VID) && port.pid == Some(ARIA_PID)
+        })?
+        .serial_number
 }
 
 fn preferred_serial_port_name(port_name: &str) -> String {

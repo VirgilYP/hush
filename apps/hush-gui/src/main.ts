@@ -16,6 +16,7 @@ interface PortInfo {
   portName: string;
   kind: string;
   displayName: string;
+  probeLabel?: string;
   vid: number | null;
   pid: number | null;
   serialNumber: string | null;
@@ -92,6 +93,7 @@ interface RttStatus {
   instanceId: string;
   sessionName: string;
   probe: string;
+  probeLabel?: string;
   state: string;
   desired: boolean;
   borrower: string | null;
@@ -118,7 +120,7 @@ interface RttEvent {
   message: string | null;
 }
 
-interface AriaProbe { serial: string; displayName: string; selector: string; ports: PortInfo[]; }
+interface AriaProbe { serial: string; displayName: string; probeLabel?: string; selector: string; ports: PortInfo[]; }
 interface AriaStatus { mode: "uart" | "swd" | "off"; result: string; pending: boolean; dtr: boolean; baudApplied: number; firmware: string; }
 interface RttDiscovery { address: number; source: string; channels: number[]; }
 
@@ -127,6 +129,8 @@ interface RttProbe { selector: string; displayName: string; }
 interface ConnectionInfo {
   transport: Transport;
   displayName: string;
+  probeSerial?: string;
+  probeLabel?: string;
   detail: string;
   logPath: string;
 }
@@ -275,6 +279,9 @@ class HushApp {
   private ariaProbes: AriaProbe[] = [];
   private ariaStatus: AriaStatus | null = null;
   private ariaStatusEpoch = 0;
+  private ariaScanEpoch = 0;
+  private rttScanEpoch = 0;
+  private portScanEpoch = 0;
   private operationBusy = false;
   private sendBusy = false;
   private rttOwner: "aria" | "rtt" | null = null;
@@ -963,11 +970,24 @@ class HushApp {
 
   private async refreshAriaProbes(): Promise<void> {
     if (!isTauriRuntime()) { this.updateAriaControls(); return; }
+    const epoch = ++this.ariaScanEpoch;
     try {
-      this.ariaProbes = await invoke<AriaProbe[]>("aria_probes");
+      const probes = await invoke<AriaProbe[]>("aria_probes");
+      if (epoch !== this.ariaScanEpoch) return;
+      this.ariaProbes = probes;
+      const connection = this.connectionInfo;
+      if (this.serialOwner === "aria" && connection?.probeSerial) {
+        const connectedProbe = probes.find(p => p.serial === connection.probeSerial);
+        this.refreshSerialProbeLabel(connectedProbe?.probeLabel);
+      }
       if (!this.config.aria.serial && this.ariaProbes.length === 1) this.config.aria.serial = this.ariaProbes[0].serial;
       this.bindAriaSelection(); await this.refreshAriaStatus(); this.scheduleSave();
-    } catch (error) { this.ariaProbes = []; this.bindAriaSelection(); this.showActivity(`Aria discovery failed: ${String(error)}`, true); }
+    } catch (error) {
+      if (epoch !== this.ariaScanEpoch) return;
+      this.ariaProbes = [];
+      this.bindAriaSelection();
+      this.showActivity(`Aria discovery failed: ${String(error)}`, true);
+    }
   }
 
   private async refreshAriaStatus(): Promise<void> {
@@ -993,9 +1013,12 @@ class HushApp {
       button.disabled = this.operationBusy || this.connected || (this.rttConnected && this.rttOwner === "aria");
     }
     const label = this.element<HTMLElement>("#aria-status");
-    label.textContent = this.operationBusy ? "Connecting / switching…" : this.ariaStatus
+    const probe = this.selectedAria();
+    const status = this.operationBusy ? "Connecting / switching…" : this.ariaStatus
       ? `Probe ${this.ariaStatus.mode.toUpperCase()} · ${this.ariaStatus.firmware}${this.ariaStatus.pending || this.ariaStatus.dtr ? " · in use" : ""}`
       : this.config.aria.serial ? "Probe state unknown" : "Probe not selected";
+    label.textContent = probe?.probeLabel ? `${probe.probeLabel} · ${status}` : status;
+    label.title = probe?.serial ?? "";
     if (this.isAria) this.element<HTMLButtonElement>("#refresh-ports").disabled = this.operationBusy;
     this.element<HTMLSelectElement>("#rtt-probe").disabled = this.isAria || this.rttConnected || this.operationBusy;
     this.element<HTMLSelectElement>("#rtt-protocol").disabled = this.isAria || this.rttConnected || this.operationBusy;
@@ -1010,7 +1033,9 @@ class HushApp {
     try {
       this.ariaStatus = await invoke<AriaStatus>("aria_set_mode", { serial, mode });
       if (this.ariaStatus.mode !== mode || this.ariaStatus.pending || this.ariaStatus.result !== "ok") throw new Error("Probe mode readback mismatch");
-      this.showActivity(`Aria ${this.ariaStatus.mode.toUpperCase()} verified. Target pin routing is configured on the board.`);
+      const probe = this.selectedAria();
+      const name = probe?.probeLabel ? `Aria ${probe.probeLabel}` : "Aria";
+      this.showActivity(`${name} ${this.ariaStatus.mode.toUpperCase()} verified. Target pin routing is configured on the board.`);
     } catch (error) { this.ariaStatus = null; this.showActivity(`Aria switch failed: ${String(error)}`, true); }
     finally { this.operationBusy = false; this.applyTransportControls(); this.updateConnectionControls(); }
   }
@@ -1097,10 +1122,15 @@ class HushApp {
 
   private async refreshRttProbes(): Promise<void> {
     if (!isTauriRuntime()) return;
+    const epoch = ++this.rttScanEpoch;
     try {
-      this.rttProbes = await invoke<RttProbe[]>("rtt_probes");
+      const probes = await invoke<RttProbe[]>("rtt_probes");
+      if (epoch !== this.rttScanEpoch) return;
+      this.rttProbes = probes;
       this.renderRttProbes();
-    } catch (error) { this.showActivity(`RTT probe scan failed: ${String(error)}`, true); }
+    } catch (error) {
+      if (epoch === this.rttScanEpoch) this.showActivity(`RTT probe scan failed: ${String(error)}`, true);
+    }
   }
 
   private renderRttProbes(): void {
@@ -1122,6 +1152,7 @@ class HushApp {
       const option = document.createElement("option");
       option.value = probe.selector;
       option.textContent = probe.displayName;
+      option.title = `${probe.displayName} · ${probe.selector}`;
       select.append(option);
     }
     select.value = this.rttSettings.probe;
@@ -1191,7 +1222,9 @@ class HushApp {
       this.updateRttStatus();
       this.closeRttDialog();
       this.element<HTMLElement>("#rtt-connect-error").hidden = true;
-      this.showActivity(`RTT session ${r.sessionName} opened. Agent observation is available.`);
+      const probeLabel = this.rttStatus.probeLabel;
+      const sessionLabel = probeLabel ? `${r.sessionName} (${probeLabel})` : r.sessionName;
+      this.showActivity(`RTT session ${sessionLabel} opened. Agent observation is available.`);
       this.scheduleSave();
     } catch (error) {
       this.rttChannel = null;
@@ -1233,12 +1266,13 @@ class HushApp {
     const status = this.rttStatus;
     if (status?.address !== null && status?.address !== undefined) this.discovered = { address: status.address, source: status.addressSource ?? "RTT", channels: [] };
     const label = this.element<HTMLElement>("#rtt-status");
-    label.textContent = status
+    const state = status
       ? status.borrower
         ? `${status.state} · ${status.borrower} · ${status.reason ?? "probe operation"}`
         : `${status.state} · ${status.observers} Agent viewer${status.observers === 1 ? "" : "s"}`
       : "Disconnected";
-    label.title = label.textContent;
+    label.textContent = status?.probeLabel ? `${status.probeLabel} · ${state}` : state;
+    label.title = status?.probeLabel ? `${label.textContent} · ${status.probe}` : label.textContent;
     this.element<HTMLElement>("#rtt-empty-state").hidden =
       this.rttConnected || this.rttText.length > 0;
     const loaned = status?.state === "leased" || status?.state === "releasing";
@@ -1248,6 +1282,7 @@ class HushApp {
     const indicator = this.element<HTMLElement>("#rtt-tab-indicator");
     indicator.classList.toggle("active", this.rttConnected && !loaned);
     indicator.classList.toggle("loaned", loaned);
+    indicator.title = status?.probeLabel ? label.title : "";
     const disconnect = this.element<HTMLButtonElement>("#rtt-disconnect");
     disconnect.hidden = !this.rttConnected;
     disconnect.disabled = loaned;
@@ -1451,6 +1486,7 @@ class HushApp {
       return;
     }
     const refresh = this.element<HTMLButtonElement>("#refresh-ports");
+    const epoch = ++this.portScanEpoch;
     refresh.classList.add("spinning");
     try {
       if (this.isAria) {
@@ -1458,7 +1494,16 @@ class HushApp {
         return;
       }
       if (this.config.transport === "uart") {
-        this.ports = await invoke<PortInfo[]>("serial_ports");
+        const ports = await invoke<PortInfo[]>("serial_ports");
+        if (epoch !== this.portScanEpoch) return;
+        this.ports = ports;
+        const connection = this.connectionInfo;
+        if (this.serialOwner === "uart" && connection?.probeSerial) {
+          const connectedPort = ports.find(p =>
+            p.portName === connection.displayName && p.serialNumber === connection.probeSerial,
+          );
+          this.refreshSerialProbeLabel(connectedPort?.probeLabel);
+        }
         const saved = this.serialSettings.portName;
         if (saved.startsWith("/dev/tty.")) {
           const callout = saved.replace("/dev/tty.", "/dev/cu.");
@@ -1481,7 +1526,9 @@ class HushApp {
             : `${this.ports.length} serial ${this.ports.length === 1 ? "device" : "devices"} found.`,
         );
       } else {
-        this.hidDevices = await invoke<HidDeviceInfo[]>("hid_devices");
+        const devices = await invoke<HidDeviceInfo[]>("hid_devices");
+        if (epoch !== this.portScanEpoch) return;
+        this.hidDevices = devices;
         if (
           this.config.hid.path &&
           !this.hidDevices.some((device) => device.path === this.config.hid.path)
@@ -1501,9 +1548,9 @@ class HushApp {
       this.renderPortOptions();
       this.updateConnectionControls();
     } catch (error) {
-      this.showActivity(`Device scan failed: ${String(error)}`, true);
+      if (epoch === this.portScanEpoch) this.showActivity(`Device scan failed: ${String(error)}`, true);
     } finally {
-      refresh.classList.remove("spinning");
+      if (epoch === this.portScanEpoch) refresh.classList.remove("spinning");
     }
   }
 
@@ -1540,6 +1587,7 @@ class HushApp {
         ? (device as PortInfo).portName
         : (device as HidDeviceInfo).path;
       option.textContent = device.displayName;
+      option.title = device.displayName;
       select.append(option);
     }
     select.value = isUart ? this.serialSettings.portName : this.config.hid.path;
@@ -1592,14 +1640,16 @@ class HushApp {
       this.serialOwner = this.isAria ? "aria" : this.config.transport;
       this.updateConnectionControls();
       this.updateConnectionStatus();
-      this.element<HTMLElement>("#port-detail").textContent = this.connectionInfo.detail;
+      this.element<HTMLElement>("#port-detail").textContent = this.serialConnectionLabel(this.connectionInfo.detail);
       this.element<HTMLButtonElement>("#log-path").textContent = this.connectionInfo.logPath;
       this.appendTerminal(
-        `[Hush] Connected via ${this.connectionInfo.transport.toUpperCase()} · ${this.connectionInfo.displayName}\n`,
+        `[Hush] Connected via ${this.connectionInfo.transport.toUpperCase()} · ${this.serialConnectionLabel(this.connectionInfo.displayName)}\n`,
       );
       this.showActivity(
         this.connectionInfo.transport === "uart"
-          ? "Serial port connected."
+          ? this.connectionInfo.probeLabel
+            ? `Serial port connected · ${this.connectionInfo.probeLabel}.`
+            : "Serial port connected."
           : "DM30 USB HID connected · commands use report ID 1.",
       );
       this.scheduleSave();
@@ -1675,12 +1725,26 @@ class HushApp {
     button.textContent = connecting ? "Working…" : this.connected ? "Disconnect" : "Connect";
   }
 
+  private serialConnectionLabel(detail: string): string {
+    const info = this.connectionInfo;
+    return info?.probeLabel && info.probeSerial ? `${info.probeLabel} · ${info.probeSerial} · ${detail}` : detail;
+  }
+
+  private refreshSerialProbeLabel(label?: string): void {
+    const info = this.connectionInfo;
+    if (!info || info.probeLabel === label) return;
+    info.probeLabel = label;
+    this.updateConnectionStatus();
+    this.element<HTMLElement>("#port-detail").textContent = this.serialConnectionLabel(info.detail);
+  }
+
   private updateConnectionStatus(): void {
     const status = this.element<HTMLElement>("#connection-status");
     status.classList.toggle("connected", this.connected);
     status.classList.toggle("disconnected", !this.connected);
+    const label = this.connectionInfo?.probeLabel;
     status.querySelector<HTMLElement>(".status-label")!.textContent = this.connected
-      ? "Connected"
+      ? label ? `Connected · ${label}` : "Connected"
       : "Disconnected";
   }
 

@@ -398,6 +398,22 @@ packaging is outside this CLI change.
 
 ### Aria probe connections (GUI 0.5.7)
 
+Use the probe's full USB serial to set its display name in
+`~/.config/aria/probes.toml`. Refresh the device list to pick up edits.
+
+```toml
+version = 1
+
+[probes]
+"ARIA-000000000000001A" = "27a"
+"ARIA-000000000000001B" = { label = "27b", note = "bench B" }
+```
+
+`ARIA_PROBES_FILE` selects a different TOML file as the sole source. With no
+override and no default TOML file, Hush can read the `## 本机 ARIA Probe 代号`
+table in `~/.codex/AGENTS.md`. An unreadable or malformed TOML file and unknown
+probes leave the usual hardware labels visible.
+
 Select **Aria**, then use the single device picker in the top toolbar to choose
 one physical probe by its serial number and CDC path. The same selection stays
 visible in both **UART** and **RTT** modes; there is no second Probe picker.
