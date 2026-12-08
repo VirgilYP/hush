@@ -1,6 +1,6 @@
 [package]
 name = "hush-gui"
-version = "0.2.0"
+version = "0.5.7"
 description = "A macOS-first UART and USB HID console with reusable command banks."
 authors = ["Pawpaw Technology"]
 edition = "2021"

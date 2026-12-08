@@ -1,4 +1,6 @@
+mod aria;
 use hidapi::{HidApi, HidDevice};
+use hush::rtt::{self, RttConfig, RttEvent, RttSession, RttStatus};
 use hush::{
     encode_payload, list_serial_ports, LineEnding, PayloadMode, PortInfo, SerialSession,
     SerialSettings, SessionEvent,
@@ -21,7 +23,10 @@ use tauri_plugin_dialog::DialogExt;
 struct AppState {
     serial_session: Arc<Mutex<Option<SerialSession>>>,
     hid_session: Arc<Mutex<Option<HidSession>>>,
+    rtt_session: Arc<Mutex<Option<Arc<RttSession>>>>,
     config_path: PathBuf,
+    connection_operation: Arc<Mutex<()>>,
+    aria_uart_lock: Arc<Mutex<Option<std::fs::File>>>,
 }
 
 const DM30_HID_VENDOR_ID: u16 = 0x1acc;
@@ -81,6 +86,15 @@ struct SendRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RttSendRequest {
+    channel: usize,
+    mode: PayloadMode,
+    value: String,
+    line_ending: LineEnding,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatchSendRequest {
     transport: Transport,
     commands: Vec<String>,
@@ -123,6 +137,49 @@ struct PersistedHidSettings {
     path: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+struct PersistedRttSettings {
+    session_name: String,
+    probe: String,
+    chip: String,
+    target_yaml: String,
+    elf: String,
+    scan_address: String,
+    auto_scan: bool,
+    poll_ms: u64,
+    protocol: String,
+    speed_khz: u32,
+    allow_borrow: bool,
+    display_channel: usize,
+    display_format: String,
+    input_channel: usize,
+    line_ending: LineEnding,
+}
+
+impl Default for PersistedRttSettings {
+    fn default() -> Self {
+        Self {
+            session_name: "dut-rtt".into(),
+            probe: String::new(),
+            chip: String::new(),
+            target_yaml: String::new(),
+            elf: String::new(),
+            scan_address: String::new(),
+            auto_scan: false,
+            poll_ms: 20,
+            protocol: "swd".into(),
+            speed_khz: 1000,
+            allow_borrow: true,
+            display_channel: 0,
+            display_format: "text".into(),
+            input_channel: 0,
+            line_ending: LineEnding::Lf,
+        }
+    }
+}
+
 impl Default for PersistedSerialSettings {
     fn default() -> Self {
         Self {
@@ -138,6 +195,7 @@ impl Default for PersistedSerialSettings {
 #[serde(default)]
 struct UiPreferences {
     terminal_dark: bool,
+    receive_format: String,
     split_percent: u8,
     dm30_gain_mid: i32,
     dm30_gain_db: i32,
@@ -148,6 +206,7 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             terminal_dark: true,
+            receive_format: "text".into(),
             split_percent: 64,
             dm30_gain_mid: 8,
             dm30_gain_db: 0,
@@ -157,9 +216,38 @@ impl Default for UiPreferences {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PersistedAriaSettings {
+    serial: String,
+    mode: String,
+    uart: PersistedSerialSettings,
+    rtt: PersistedRttSettings,
+}
+impl Default for PersistedAriaSettings {
+    fn default() -> Self {
+        Self {
+            serial: String::new(),
+            mode: "uart".into(),
+            uart: PersistedSerialSettings {
+                baud_rate: 3_000_000,
+                ..Default::default()
+            },
+            rtt: PersistedRttSettings {
+                auto_scan: true,
+                session_name: "aria-rtt".into(),
+                speed_khz: 100,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppConfig {
     version: u8,
+    #[serde(default)]
+    console_mode: Option<String>,
     #[serde(default = "default_command_bank_name")]
     command_bank_name: String,
     #[serde(default)]
@@ -167,6 +255,10 @@ struct AppConfig {
     serial: PersistedSerialSettings,
     #[serde(default)]
     hid: PersistedHidSettings,
+    #[serde(default)]
+    rtt: PersistedRttSettings,
+    #[serde(default)]
+    aria: PersistedAriaSettings,
     ui: UiPreferences,
     slots: Vec<CommandSlot>,
 }
@@ -175,10 +267,13 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             version: 2,
+            console_mode: None,
             command_bank_name: default_command_bank_name(),
             transport: Transport::Uart,
             serial: PersistedSerialSettings::default(),
             hid: PersistedHidSettings::default(),
+            rtt: PersistedRttSettings::default(),
+            aria: PersistedAriaSettings::default(),
             ui: UiPreferences::default(),
             slots: dm30_command_slots(),
         }
@@ -507,6 +602,7 @@ fn is_dm30_hid_identity(vendor_id: u16, product_id: u16) -> bool {
 #[tauri::command]
 async fn connect_serial(
     settings: SerialSettings,
+    aria_serial: Option<String>,
     on_event: Channel<SerialUiEvent>,
     state: State<'_, AppState>,
 ) -> Result<ConnectionInfo, String> {
@@ -536,8 +632,60 @@ async fn connect_serial(
     let connected_port_name = settings.port_name.clone();
     let connected_baud_rate = settings.baud_rate;
     let (event_tx, event_rx) = mpsc::channel();
-    let session = tauri::async_runtime::spawn_blocking(move || {
-        SerialSession::open(&settings, None, event_tx)
+    let operation = state.connection_operation.clone();
+    let serial_store = state.serial_session.clone();
+    let rtt_store = state.rtt_session.clone();
+    let aria_lock = state.aria_uart_lock.clone();
+    let log_path = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _operation = operation.lock().map_err(|_| "connection lock poisoned")?;
+        if serial_store
+            .lock()
+            .map_err(|_| "serial lock poisoned")?
+            .is_some()
+        {
+            return Err("Serial already connected".into());
+        }
+        let reservation = if let Some(serial) = aria_serial {
+            if rtt_store.lock().map_err(|_| "RTT lock poisoned")?.is_some() {
+                return Err("Disconnect RTT before selecting Aria UART".into());
+            }
+            let probe = aria::selected(&serial)?;
+            if !probe
+                .ports
+                .iter()
+                .any(|p| p.port_name == settings.port_name)
+            {
+                return Err("Serial port does not belong to selected Aria".into());
+            }
+            let (lock, _) = rtt::reserve_probe(&probe.selector)?;
+            aria::set_mode(&probe, "uart")?;
+            Some(lock)
+        } else {
+            let port = list_serial_ports()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|p| p.port_name == settings.port_name);
+            if let Some(port) = port.filter(|p| p.vid == Some(0x1acc) && p.pid == Some(0x1a76)) {
+                let serial = port
+                    .serial_number
+                    .ok_or("Aria serial identity is unavailable")?;
+                let probe = aria::selected(&serial)?;
+                let (lock, _) = rtt::reserve_probe(&probe.selector)?;
+                if aria::status(&serial)?.mode != "uart" {
+                    return Err("Select Aria mode to switch the probe to UART first".into());
+                }
+                Some(lock)
+            } else {
+                None
+            }
+        };
+        let session = SerialSession::open(&settings, None, event_tx).map_err(|e| e.to_string())?;
+        *aria_lock
+            .lock()
+            .map_err(|_| "Aria ownership lock poisoned")? = reservation;
+        let log_path = session.log_path().to_string_lossy().to_string();
+        *serial_store.lock().map_err(|_| "serial lock poisoned")? = Some(session);
+        Ok(log_path)
     })
     .await
     .map_err(|error| format!("serial open task failed: {error}"))?
@@ -546,16 +694,11 @@ async fn connect_serial(
         transport: Transport::Uart,
         display_name: connected_port_name.clone(),
         detail: format!("{connected_port_name} · {connected_baud_rate} baud · 8-N-1"),
-        log_path: session.log_path().to_string_lossy().to_string(),
+        log_path,
     };
-    let mut guard = state
-        .serial_session
-        .lock()
-        .map_err(|_| "serial session lock was poisoned".to_string())?;
-    *guard = Some(session);
-    drop(guard);
 
     let session_store = state.serial_session.clone();
+    let aria_lock = state.aria_uart_lock.clone();
     std::thread::spawn(move || {
         let mut receive_batch = Vec::with_capacity(16 * 1024);
         loop {
@@ -580,6 +723,9 @@ async fn connect_serial(
                     let _ = on_event.send(SerialUiEvent::Disconnected);
                     if let Ok(mut session) = session_store.lock() {
                         let _ = session.take();
+                        if let Ok(mut guard) = aria_lock.lock() {
+                            guard.take();
+                        }
                     }
                     break;
                 }
@@ -677,6 +823,11 @@ fn disconnect_serial(state: State<'_, AppState>) -> Result<(), String> {
     if let Some(mut session) = guard.take() {
         session.close();
     }
+    state
+        .aria_uart_lock
+        .lock()
+        .map_err(|_| "Aria lock poisoned")?
+        .take();
     Ok(())
 }
 
@@ -690,6 +841,244 @@ fn disconnect_hid(state: State<'_, AppState>) -> Result<(), String> {
         session.close();
     }
     Ok(())
+}
+
+fn prepare_aria_rtt(serial: &str, config: &RttConfig) -> Result<(), String> {
+    let probe = aria::selected(serial)?;
+    if config.probe != probe.selector || config.protocol != "swd" {
+        return Err("Aria RTT requires the selected Aria probe and SWD protocol".into());
+    }
+    let (_lock, _) = rtt::reserve_probe(&probe.selector)?;
+    aria::set_mode(&probe, "swd")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn aria_probes() -> Result<Vec<aria::AriaProbe>, String> {
+    aria::list()
+}
+#[tauri::command]
+fn aria_status(serial: String) -> Result<aria::AriaStatus, String> {
+    aria::status(&serial)
+}
+#[tauri::command]
+async fn aria_set_mode(
+    serial: String,
+    mode: String,
+    state: State<'_, AppState>,
+) -> Result<aria::AriaStatus, String> {
+    let operation = state.connection_operation.clone();
+    let serial_store = state.serial_session.clone();
+    let rtt_store = state.rtt_session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation.lock().map_err(|_| "connection lock poisoned")?;
+        if serial_store
+            .lock()
+            .map_err(|_| "serial lock poisoned")?
+            .is_some()
+            || rtt_store.lock().map_err(|_| "RTT lock poisoned")?.is_some()
+        {
+            return Err(
+                "Disconnect this window's UART/RTT session before switching Aria pins".into(),
+            );
+        }
+        let probe = aria::selected(&serial)?;
+        let (_lock, _) = rtt::reserve_probe(&probe.selector)?;
+        aria::set_mode(&probe, &mode)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn discover_rtt(
+    config: RttConfig,
+    aria_serial: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<rtt::RttDiscovery, String> {
+    let operation = state.connection_operation.clone();
+    let serial_store = state.serial_session.clone();
+    let rtt_store = state.rtt_session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation.lock().map_err(|_| "connection lock poisoned")?;
+        if rtt_store.lock().map_err(|_| "RTT lock poisoned")?.is_some() {
+            return Err("Disconnect RTT before discovering its address".into());
+        }
+        if let Some(serial) = aria_serial {
+            if serial_store
+                .lock()
+                .map_err(|_| "serial lock poisoned")?
+                .is_some()
+            {
+                return Err("Disconnect UART before RTT discovery".into());
+            }
+            prepare_aria_rtt(&serial, &config)?;
+        } else {
+            if config.probe.starts_with("1acc:1a76") {
+                for probe in aria::list()? {
+                    if probe.selector == config.probe {
+                        aria::ensure_ports_idle(&probe)?;
+                    }
+                }
+            }
+        }
+        rtt::discover(config)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn rtt_probes() -> Vec<rtt::ProbeInfo> {
+    rtt::list_probes()
+}
+
+#[tauri::command]
+async fn connect_rtt(
+    config: RttConfig,
+    aria_serial: Option<String>,
+    on_event: Channel<RttEvent>,
+    state: State<'_, AppState>,
+) -> Result<RttStatus, String> {
+    {
+        let guard = state
+            .rtt_session
+            .lock()
+            .map_err(|_| "RTT lock poisoned".to_string())?;
+        if guard.is_some() {
+            return Err("RTT already connected in this window".into());
+        }
+    }
+    let operation = state.connection_operation.clone();
+    let serial_store = state.serial_session.clone();
+    let rtt_store = state.rtt_session.clone();
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation.lock().map_err(|_| "connection lock poisoned")?;
+        if rtt_store.lock().map_err(|_| "RTT lock poisoned")?.is_some() {
+            return Err("RTT already connected".into());
+        }
+        if let Some(serial) = aria_serial {
+            if serial_store
+                .lock()
+                .map_err(|_| "serial lock poisoned")?
+                .is_some()
+            {
+                return Err("Disconnect UART before selecting Aria RTT".into());
+            }
+            prepare_aria_rtt(&serial, &config)?;
+        } else {
+            // Generic RTT must also reject a CDC owner of the same Aria.
+            if config.probe.starts_with("1acc:1a76") {
+                for probe in aria::list()? {
+                    if probe.selector == config.probe {
+                        aria::ensure_ports_idle(&probe)?;
+                    }
+                }
+            }
+        }
+        let session = RttSession::start(config)?;
+        *rtt_store.lock().map_err(|_| "RTT lock poisoned")? = Some(session.clone());
+        Ok::<_, String>(session)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let status = session.status();
+    std::thread::spawn(move || {
+        let mut cursor = 0;
+        loop {
+            let (events, stopped) = session.events_since(cursor, Duration::from_secs(1));
+            for event in events {
+                cursor = event.seq;
+                if on_event.send(event).is_err() {
+                    return;
+                }
+            }
+            if stopped {
+                return;
+            }
+        }
+    });
+    Ok(status)
+}
+
+#[tauri::command]
+async fn disconnect_rtt(state: State<'_, AppState>) -> Result<(), String> {
+    let session = state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "RTT not connected".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || session.shutdown())
+        .await
+        .map_err(|e| e.to_string())??;
+    *state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned".to_string())? = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pause_rtt(state: State<'_, AppState>) -> Result<RttStatus, String> {
+    let session = state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "RTT not connected".to_string())?;
+    tauri::async_runtime::spawn_blocking({
+        let session = session.clone();
+        move || session.pause()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(session.status())
+}
+
+#[tauri::command]
+fn resume_rtt(state: State<'_, AppState>) -> Result<RttStatus, String> {
+    let session = state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "RTT not connected".to_string())?;
+    session.resume()?;
+    Ok(session.status())
+}
+
+#[tauri::command]
+fn rtt_status(state: State<'_, AppState>) -> Option<RttStatus> {
+    state.rtt_session.lock().ok()?.as_ref().map(|s| s.status())
+}
+
+#[tauri::command]
+fn set_rtt_elf(path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let session = state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "RTT not connected".to_string())?;
+    session.set_elf(PathBuf::from(path))
+}
+
+#[tauri::command]
+async fn send_rtt_payload(
+    request: RttSendRequest,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let bytes = encode_payload(request.mode, &request.value, request.line_ending)
+        .map_err(|error| error.to_string())?;
+    let session = state
+        .rtt_session
+        .lock()
+        .map_err(|_| "RTT lock poisoned")?
+        .clone()
+        .ok_or_else(|| "Connect RTT before sending".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || session.write(request.channel, bytes))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -795,6 +1184,22 @@ fn load_app_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 fn save_app_config(config: AppConfig, state: State<'_, AppState>) -> Result<(), String> {
     write_config_atomically(&state.config_path, &config)
         .map_err(|error| format!("Could not save {}: {error}", state.config_path.display()))
+}
+
+#[tauri::command]
+fn choose_rtt_elf(app: AppHandle) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_title("Choose the matching firmware ELF")
+        .blocking_pick_file();
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    selected
+        .into_path()
+        .map(|path| Some(path.to_string_lossy().into_owned()))
+        .map_err(|error| format!("Selected ELF is not a local file: {error}"))
 }
 
 #[tauri::command]
@@ -930,7 +1335,10 @@ pub fn run() {
             app.manage(AppState {
                 serial_session: Arc::new(Mutex::new(None)),
                 hid_session: Arc::new(Mutex::new(None)),
+                rtt_session: Arc::new(Mutex::new(None)),
                 config_path,
+                connection_operation: Arc::new(Mutex::new(())),
+                aria_uart_lock: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -941,7 +1349,20 @@ pub fn run() {
             connect_hid,
             disconnect_serial,
             disconnect_hid,
+            aria_probes,
+            aria_status,
+            aria_set_mode,
+            discover_rtt,
+            rtt_probes,
+            connect_rtt,
+            disconnect_rtt,
+            pause_rtt,
+            resume_rtt,
+            rtt_status,
+            set_rtt_elf,
+            choose_rtt_elf,
             send_payload,
+            send_rtt_payload,
             send_batch,
             load_app_config,
             save_app_config,
@@ -955,6 +1376,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_configs_migrate_without_mixing_aria_settings() {
+        let mut json = serde_json::to_value(AppConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("aria");
+        json["rtt"].as_object_mut().unwrap().remove("autoScan");
+        json["rtt"].as_object_mut().unwrap().remove("inputChannel");
+        json["rtt"].as_object_mut().unwrap().remove("lineEnding");
+        json["ui"].as_object_mut().unwrap().remove("receiveFormat");
+        let mut config: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.aria.uart.baud_rate, 3_000_000);
+        assert!(config.aria.rtt.auto_scan);
+        assert!(!config.rtt.auto_scan);
+        assert_eq!(config.rtt.input_channel, 0);
+        assert_eq!(config.rtt.line_ending, LineEnding::Lf);
+        assert_eq!(config.aria.rtt.line_ending, LineEnding::Lf);
+        assert_eq!(config.ui.receive_format, "text");
+        config.aria.uart.baud_rate = 921_600;
+        config.aria.rtt.chip = "test-target".into();
+        config.ui.receive_format = "hex".into();
+        let roundtrip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(roundtrip.serial.baud_rate, 115_200);
+        assert_eq!(roundtrip.aria.uart.baud_rate, 921_600);
+        assert_eq!(roundtrip.aria.rtt.chip, "test-target");
+        assert!(roundtrip.rtt.chip.is_empty());
+        assert_eq!(roundtrip.ui.receive_format, "hex");
+    }
 
     #[test]
     fn default_config_has_fourteen_editable_slots() {

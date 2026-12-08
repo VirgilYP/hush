@@ -1,9 +1,15 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { CommandHistory } from "./command-history";
+import { getVersion } from "@tauri-apps/api/app";
+import packageInfo from "../package.json";
+import { AnsiRenderer } from "./ansi";
+import { formatHexBytes } from "./hex-display";
 import "./style.css";
 
 type PayloadMode = "text" | "hex";
 type LineEnding = "cr" | "lf" | "crlf" | "none";
 type Transport = "uart" | "hid";
+type ConsoleMode = Transport | "rtt" | "aria";
 type PauseReason = "manual" | "scroll" | null;
 
 interface PortInfo {
@@ -39,6 +45,7 @@ interface CommandSlot {
 
 interface AppConfig {
   version: number;
+  consoleMode?: ConsoleMode;
   commandBankName: string;
   transport: Transport;
   serial: {
@@ -49,8 +56,11 @@ interface AppConfig {
   hid: {
     path: string;
   };
+  rtt: RttSettings;
+  aria: { serial: string; mode: "uart" | "rtt"; uart: AppConfig["serial"]; rtt: RttSettings };
   ui: {
     terminalDark: boolean;
+    receiveFormat: "text" | "hex";
     splitPercent: number;
     dm30GainMid: number;
     dm30GainDb: number;
@@ -58,6 +68,61 @@ interface AppConfig {
   };
   slots: CommandSlot[];
 }
+
+interface RttSettings {
+  sessionName: string;
+  probe: string;
+  chip: string;
+  targetYaml: string;
+  elf: string;
+  scanAddress: string;
+  autoScan: boolean;
+  pollMs: number;
+  protocol: "swd" | "jtag";
+  speedKhz: number;
+  allowBorrow: boolean;
+  displayChannel: number;
+  displayFormat: "text" | "bytes";
+  inputChannel: number;
+  lineEnding: LineEnding;
+}
+
+interface RttStatus {
+  protocolVersion: number;
+  instanceId: string;
+  sessionName: string;
+  probe: string;
+  state: string;
+  desired: boolean;
+  borrower: string | null;
+  reason: string | null;
+  observers: number;
+  lastSeq: number;
+  logPrefix: string;
+  socketPath: string;
+  address: number | null;
+  addressSource: string | null;
+  downChannels?: Array<{ number: number; name: string | null }>;
+}
+
+interface RttEvent {
+  protocolVersion: number;
+  instanceId: string;
+  source: string;
+  seq: number;
+  epoch: number;
+  timeMs: number;
+  kind: string;
+  channel: number | null;
+  dataBase64: string | null;
+  message: string | null;
+}
+
+interface AriaProbe { serial: string; displayName: string; selector: string; ports: PortInfo[]; }
+interface AriaStatus { mode: "uart" | "swd" | "off"; result: string; pending: boolean; dtr: boolean; baudApplied: number; firmware: string; }
+interface RttDiscovery { address: number; source: string; channels: number[]; }
+
+interface RttProbe { selector: string; displayName: string; }
 
 interface ConnectionInfo {
   transport: Transport;
@@ -154,8 +219,20 @@ function defaultConfig(): AppConfig {
     hid: {
       path: "",
     },
+    rtt: {
+      sessionName: "dut-rtt", probe: "", chip: "", targetYaml: "", elf: "",
+      scanAddress: "", autoScan: false, pollMs: 20, protocol: "swd", speedKhz: 1000, allowBorrow: true,
+      displayChannel: 0, displayFormat: "text", inputChannel: 0, lineEnding: "lf",
+    },
+    aria: {
+      serial: "", mode: "uart", uart: { portName: "", baudRate: 3_000_000, lineEnding: "cr" },
+      rtt: { sessionName: "aria-rtt", probe: "", chip: "", targetYaml: "", elf: "",
+        scanAddress: "", autoScan: true, pollMs: 20, protocol: "swd", speedKhz: 100,
+        allowBorrow: true, displayChannel: 0, displayFormat: "text", inputChannel: 0, lineEnding: "lf" },
+    },
     ui: {
       terminalDark: true,
+      receiveFormat: "text",
       splitPercent: 64,
       dm30GainMid: 8,
       dm30GainDb: 0,
@@ -191,10 +268,29 @@ function isTauriRuntime(): boolean {
 
 class HushApp {
   private readonly root: HTMLElement;
+  private readonly commandHistory = new CommandHistory();
   private config: AppConfig = defaultConfig();
+  private activeMode: ConsoleMode = "uart";
+  private commandsVisible = false;
+  private ariaProbes: AriaProbe[] = [];
+  private ariaStatus: AriaStatus | null = null;
+  private ariaStatusEpoch = 0;
+  private operationBusy = false;
+  private sendBusy = false;
+  private rttOwner: "aria" | "rtt" | null = null;
+  private discovered: RttDiscovery | null = null;
+
+  private get isAria(): boolean { return this.activeMode === "aria"; }
+  private get isRttMode(): boolean { return this.activeMode === "rtt" || (this.isAria && this.config.aria.mode === "rtt"); }
+  private get serialSettings(): AppConfig["serial"] { return this.isAria ? this.config.aria.uart : this.config.serial; }
+  private get rttSettings(): RttSettings { return this.isAria ? this.config.aria.rtt : this.config.rtt; }
+  private set rttSettings(value: RttSettings) { if (this.isAria) this.config.aria.rtt = value; else this.config.rtt = value; }
+  private get captureSettings(): RttSettings { return this.rttOwner === "aria" ? this.config.aria.rtt : this.config.rtt; }
+
   private ports: PortInfo[] = [];
   private hidDevices: HidDeviceInfo[] = [];
   private connected = false;
+  private serialOwner: "aria" | Transport | null = null;
   private connectionInfo: ConnectionInfo | null = null;
   private transportChannel: Channel<SerialUiEvent> | null = null;
   private receivePaused = false;
@@ -204,13 +300,24 @@ class HushApp {
   private terminalText = "";
   private terminalPendingText = "";
   private terminalNeedsFullRender = false;
-  private terminalTextNode: Text | null = null;
+  private readonly terminalAnsi = new AnsiRenderer();
   private rxBytes = 0;
   private txBytes = 0;
   private saveTimer: number | undefined;
   private terminalRenderTimer: number | undefined;
   private draggedSlotId: string | null = null;
-  private readonly decoder = new TextDecoder("utf-8", { fatal: false });
+  private decoder = new TextDecoder("utf-8", { fatal: false });
+  private rttConnected = false;
+  private rttStatus: RttStatus | null = null;
+  private rttChannel: Channel<RttEvent> | null = null;
+  private rttProbes: RttProbe[] = [];
+  private rttText = "";
+  private rttPending = "";
+  private rttDisplayPaused = false;
+  private rttPauseReason: PauseReason = null;
+  private rttRenderTimer: number | undefined;
+  private readonly rttAnsi = new AnsiRenderer();
+  private readonly rttDecoders = new Map<number, TextDecoder>();
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -237,19 +344,25 @@ class HushApp {
           <div class="brand-lockup" aria-label="Hush">
             <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
             <strong>Hush</strong>
+            <span id="app-version" class="app-version" title="Hush GUI version">v${packageInfo.version}</span>
           </div>
 
-          <div class="transport-switch" role="group" aria-label="Command transport">
+          <div class="transport-switch" role="group" aria-label="Console mode">
             <button id="transport-uart" class="transport-option active" type="button" data-transport="uart">UART</button>
             <button id="transport-hid" class="transport-option" type="button" data-transport="hid" title="DM30 USB HID · 64-byte reports">USB HID</button>
+            <button id="transport-aria" class="transport-option" type="button" data-transport="aria">Aria</button>
+            <button id="transport-rtt" class="transport-option" type="button" data-transport="rtt">RTT<span id="rtt-tab-indicator" class="source-indicator" aria-hidden="true"></span></button>
           </div>
 
+          <div class="device-picker">
           <label class="compact-field port-field">
             <span id="device-field-label">Port</span>
             <select id="port-select" aria-label="Device"></select>
           </label>
           <button id="refresh-ports" class="icon-button" type="button" title="Refresh devices" aria-label="Refresh devices">↻</button>
 
+          </div>
+          <div class="device-toolbar">
           <label class="compact-field baud-field">
             <span>Baud</span>
             <input id="baud-rate" type="number" min="1" step="1" inputmode="numeric" aria-label="Baud rate" />
@@ -263,7 +376,23 @@ class HushApp {
             <span class="status-dot" aria-hidden="true"></span>
             <span class="status-label">Disconnected</span>
           </div>
+          </div>
+          <div class="rtt-toolbar" hidden>
+            <span class="rtt-toolbar-label">Shared probe session</span>
+            <span class="toolbar-spacer"></span>
+            <span class="rtt-connection-status"><span class="status-dot" aria-hidden="true"></span><span id="rtt-status" role="status">Disconnected</span></span>
+          </div>
         </header>
+
+        <section class="aria-toolbar" aria-label="Aria connection" hidden>
+          <div class="aria-mode-switch" role="group" aria-label="Aria console mode">
+            <button id="aria-uart" class="quiet-button" type="button" data-aria-mode="uart">UART</button>
+            <button id="aria-rtt" class="quiet-button" type="button" data-aria-mode="rtt">RTT</button>
+          </div>
+          <span class="aria-toolbar-divider"></span>
+          <span id="aria-status" class="aria-status" role="status">Probe not selected</span>
+          <span class="aria-route-note">Target pin routing is configured on the board.</span>
+        </section>
 
         <section class="workspace" aria-label="Command workspace">
           <section class="terminal-pane" aria-label="Receive terminal">
@@ -273,6 +402,11 @@ class HushApp {
                 <span id="port-detail" class="pane-detail">No device session</span>
               </div>
               <div class="header-actions">
+                <label id="receive-format-field" class="receive-format-field" title="Receive display format; changing it clears the display only">
+                  <span class="sr-only">UART receive display format</span>
+                  <select id="receive-format" aria-label="UART receive display format"><option value="text">Text</option><option value="hex">Hex</option></select>
+                </label>
+                <button id="toggle-commands" class="quiet-button" type="button" aria-expanded="false" aria-controls="command-pane">Commands</button>
                 <button id="pause-receive" class="quiet-button" type="button">Pause display</button>
                 <button id="clear-terminal" class="quiet-button" type="button">Clear</button>
                 <button id="terminal-theme" class="icon-button" type="button" title="Toggle terminal theme" aria-label="Toggle terminal theme">◐</button>
@@ -289,7 +423,11 @@ class HushApp {
             <footer class="manual-send-bar">
               <label class="manual-input-wrap">
                 <span class="sr-only">Manual command</span>
-                <input id="manual-input" type="text" autocomplete="off" spellcheck="false" placeholder="Type a command…" />
+                <input id="manual-input" type="text" autocomplete="off" spellcheck="false" placeholder="Type a command… (↑/↓ history)" aria-label="Command input; Up and Down browse history" />
+              </label>
+              <label id="rtt-input-channel-field" hidden>
+                <span class="sr-only">RTT input channel</span>
+                <select id="rtt-input-channel" aria-label="RTT input channel" title="RTT down channel"></select>
               </label>
               <label class="line-ending-field">
                 <span class="sr-only">Line ending</span>
@@ -304,7 +442,7 @@ class HushApp {
             </footer>
           </section>
 
-          <aside class="command-pane" aria-label="Reusable commands">
+          <aside id="command-pane" class="command-pane" aria-label="Reusable commands" hidden>
             <header class="pane-header command-header">
               <div class="command-title-block">
                 <h1>Commands</h1>
@@ -318,9 +456,12 @@ class HushApp {
                 <button id="load-bank" class="quiet-button" type="button">Load</button>
                 <button id="export-bank" class="quiet-button" type="button">Export</button>
                 <button id="add-slot" class="quiet-button add-slot" type="button"><span aria-hidden="true">＋</span> Add</button>
+                <button id="close-commands" class="icon-button close-pane" type="button" title="Hide commands" aria-label="Hide commands">×</button>
               </div>
             </header>
-            <div id="dm30-quick-controls" class="quick-control-bar">
+            <details id="dm30-quick-controls" class="quick-control-panel">
+              <summary>DM30 quick controls</summary>
+              <div class="quick-control-bar">
               <button id="silence-uart-reports" class="quick-action-button" type="button" disabled>
                 Silence reports
               </button>
@@ -351,12 +492,91 @@ class HushApp {
                 <button id="algorithm-off" class="algorithm-toggle off" type="button" disabled>OFF</button>
                 <button id="algorithm-on" class="algorithm-toggle on" type="button" disabled>ON</button>
               </div>
-            </div>
+              </div>
+            </details>
             <div class="slot-column-labels" aria-hidden="true">
               <span></span><span>Mode</span><span>Name & command</span><span></span><span></span>
             </div>
             <div id="command-list" class="command-list"></div>
           </aside>
+
+          <section class="rtt-workspace" aria-label="RTT console" hidden>
+            <section class="rtt-console" aria-label="RTT output panel">
+              <header class="pane-header rtt-console-header">
+                <div><h1>RTT console</h1><span id="rtt-input-hint" class="pane-detail">Connect RTT to use shell input</span></div>
+                <div class="header-actions">
+                  <button id="rtt-toggle-commands" class="quiet-button" type="button" aria-expanded="false" aria-controls="command-pane">Commands</button>
+                  <button id="rtt-open-settings" class="quiet-button" type="button">Configure RTT</button>
+                  <button id="rtt-pause-display" class="quiet-button" type="button">Pause display</button>
+                  <button id="rtt-clear" class="quiet-button" type="button">Clear</button>
+                  <button id="rtt-pause" class="quiet-button" type="button" disabled>Pause capture</button>
+                  <button id="rtt-disconnect" class="quiet-button" type="button" hidden>Disconnect</button>
+                </div>
+              </header>
+              <div id="rtt-pause-banner" class="pause-banner" role="status" hidden>
+                <span id="rtt-pause-reason">Display paused</span> · RTT capture and raw logging continue
+                <span id="rtt-paused-size"></span>
+              </div>
+              <pre id="rtt-output" class="rtt-output" tabindex="0" aria-label="RTT output"></pre>
+              <div id="rtt-empty-state" class="rtt-empty-state">
+                <strong>No RTT session</strong>
+                <span>Choose a probe and target, then discover RTT automatically or supply an address.</span>
+                <button id="rtt-empty-configure" class="primary-button" type="button">Configure RTT</button>
+              </div>
+              <div class="rtt-share-bar">
+                <div class="rtt-share-intro"><strong>Agent access</strong><span>Read-only viewers · loans pause capture</span></div>
+                <button id="rtt-copy-agent" class="quiet-button" type="button" disabled title="Copy Agent observation command">Copy observe command</button>
+                <label class="rtt-borrow" title="A loan pauses RTT and releases the probe for flashing or debugging. Capture resumes after the loan ends."><input id="rtt-allow-borrow" type="checkbox" /><span>Allow probe loans</span></label>
+              </div>
+            </section>
+            <div id="rtt-dialog-shade" class="rtt-dialog-shade" hidden></div>
+            <div id="rtt-settings-dialog" class="rtt-settings-dialog" role="dialog" aria-labelledby="rtt-settings-title">
+              <header class="rtt-dialog-header">
+                <div><h2 id="rtt-settings-title">RTT connection</h2><span>Choose the target, then connect</span></div>
+                <button id="rtt-close-settings" class="icon-button" type="button" aria-label="Close RTT settings">×</button>
+              </header>
+              <div class="rtt-config">
+                <section class="rtt-settings-group">
+                  <h2>Target</h2>
+                  <label>Probe
+                    <span class="rtt-probe-row"><select id="rtt-probe" aria-label="RTT probe"><option value="">Select a probe</option></select><button id="rtt-refresh" class="icon-button" type="button" title="Refresh probes" aria-label="Refresh RTT probes">↻</button></span>
+                  </label>
+                  <label>Chip<input id="rtt-chip" type="text" spellcheck="false" placeholder="e.g. STAR-MC1" /></label>
+                  <label>Firmware ELF
+                    <span class="rtt-elf-row"><input id="rtt-elf" type="text" spellcheck="false" placeholder="Matching firmware.elf" /><button id="rtt-browse-elf" class="quiet-button" type="button">Browse…</button></span>
+                  </label>
+                  <p class="rtt-field-help">Optional for automatic RAM discovery. If provided, use the running firmware's ELF.</p>
+                  <label>RTT address mode<select id="rtt-address-mode"><option value="auto">Automatic · ELF, then target RAM</option><option value="manual">Manual address / ELF symbol</option></select></label>
+                  <label id="rtt-manual-address">Control block address<input id="rtt-address" type="text" spellcheck="false" placeholder="0x… or use ELF symbol" /></label>
+                  <div class="rtt-discovery-row"><button id="rtt-discover" class="quiet-button" type="button">Discover address</button><output id="rtt-discovery" role="status">No address discovered</output></div>
+                  <details id="rtt-advanced" class="rtt-advanced"><summary>Advanced target options</summary>
+                    <div class="rtt-advanced-fields">
+                      <label>Target YAML<input id="rtt-yaml" type="text" spellcheck="false" placeholder="Optional target description" /></label>
+
+                      <div class="rtt-field-pair">
+                        <label>Protocol<select id="rtt-protocol"><option value="swd">SWD</option><option value="jtag">JTAG</option></select></label>
+                        <label>Speed kHz<input id="rtt-speed" type="number" min="1" /></label>
+                      </div>
+                    </div>
+                  </details>
+                </section>
+                <section class="rtt-settings-group">
+                  <h2>Session</h2>
+                  <label>Polling interval ms<input id="rtt-poll" type="number" min="1" max="1000" /></label>
+                  <label>Name<input id="rtt-session" type="text" spellcheck="false" /></label>
+                  <div class="rtt-field-pair">
+                    <label>Channel<select id="rtt-channel"><option value="0">0</option></select></label>
+                    <label>Display<select id="rtt-format"><option value="text">Text</option><option value="bytes">Byte count</option></select></label>
+                  </div>
+                </section>
+              </div>
+              <footer class="rtt-connect-bar">
+                <button id="rtt-connect" class="primary-button" type="button">Connect RTT</button>
+                <span id="rtt-connect-hint">Select a probe, chip, and matching ELF.</span>
+                <span id="rtt-connect-error" role="alert" hidden></span>
+              </footer>
+            </div>
+          </section>
         </section>
 
         <footer class="status-bar">
@@ -366,44 +586,152 @@ class HushApp {
           </div>
           <div id="activity-message" class="activity-message" role="status">Ready</div>
           <button id="log-path" class="log-path" type="button" title="Raw receive log path">Raw log starts when connected</button>
+          <span id="rtt-log-note" hidden>RTT raw bytes saved per channel</span>
         </footer>
       </main>
     `;
   }
 
   private bindShellEvents(): void {
+    this.element<HTMLButtonElement>("#toggle-commands").addEventListener("click", () => {
+      this.setCommandsVisible(!this.commandsVisible);
+    });
+    this.element<HTMLButtonElement>("#rtt-toggle-commands").addEventListener("click", () => {
+      this.setCommandsVisible(!this.commandsVisible);
+    });
+    this.element<HTMLSelectElement>("#rtt-input-channel").addEventListener("change", (event) => {
+      this.rttSettings.inputChannel = Number((event.currentTarget as HTMLSelectElement).value);
+      this.updateSendControls();
+      this.scheduleSave();
+    });
+    this.element<HTMLButtonElement>("#close-commands").addEventListener("click", () => {
+      this.setCommandsVisible(false);
+    });
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(".transport-option")) {
+      button.addEventListener("click", () => { void this.selectMode(button.dataset.transport as ConsoleMode); });
+    }
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-aria-mode]")) {
       button.addEventListener("click", () => {
-        const transport = button.dataset.transport as Transport;
-        if (this.connected || transport === this.config.transport) return;
-        this.config.transport = transport;
-        this.applyTransportControls();
-        this.renderPortOptions();
-        this.updateConnectionControls();
-        this.scheduleSave();
-        void this.refreshPorts();
-        if (transport === "hid") {
-          this.showActivity("USB HID mode · DM30 power on remains UART/shell only.");
-        }
+        if (this.operationBusy || this.connected || (this.rttConnected && this.rttOwner === "aria")) return;
+        this.config.aria.mode = button.dataset.ariaMode as "uart" | "rtt";
+        this.discovered = null;
+        this.applyConfigToControls(); this.updateAriaControls(); this.scheduleSave();
+        void this.switchAriaPins();
       });
     }
+    this.element<HTMLButtonElement>("#rtt-discover").addEventListener("click", () => { void this.discoverRtt(); });
     this.element<HTMLButtonElement>("#refresh-ports").addEventListener("click", () => {
       void this.refreshPorts();
     });
     this.element<HTMLButtonElement>("#connect-button").addEventListener("click", () => {
       void (this.connected ? this.disconnect() : this.connect());
     });
+    this.element<HTMLButtonElement>("#rtt-refresh").addEventListener("click", () => { void this.refreshRttProbes(); });
+    this.element<HTMLButtonElement>("#rtt-browse-elf").addEventListener("click", async () => {
+      if (!isTauriRuntime()) return;
+      try {
+        const path = await invoke<string | null>("choose_rtt_elf");
+        if (!path) return;
+        this.element<HTMLInputElement>("#rtt-elf").value = path;
+        this.discovered = null;
+        this.readRttConfig();
+        this.scheduleSave();
+        if (this.rttStatus?.state === "needsImage") {
+          await invoke("set_rtt_elf", { path });
+          await this.refreshRttStatus();
+        }
+      } catch (error) {
+        const message = this.element<HTMLElement>("#rtt-connect-error");
+        message.textContent = `Could not select ELF: ${String(error)}`;
+        message.hidden = false;
+      }
+    });
+    this.element<HTMLButtonElement>("#rtt-open-settings").addEventListener("click", () => this.openRttDialog());
+    this.element<HTMLButtonElement>("#rtt-empty-configure").addEventListener("click", () => this.openRttDialog());
+    this.element<HTMLButtonElement>("#rtt-close-settings").addEventListener("click", () => this.closeRttDialog());
+    this.element<HTMLElement>("#rtt-dialog-shade").addEventListener("click", () => this.closeRttDialog());
+    this.element<HTMLElement>("#rtt-settings-dialog").addEventListener("keydown", (event) => {
+      const dialog = event.currentTarget as HTMLElement;
+      if (!dialog.hasAttribute("data-fallback")) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.closeRttDialog();
+      } else if (event.key === "Tab") {
+        const focusable = [...dialog.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), summary")]
+          .filter((element) => element.getClientRects().length > 0);
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (first && last && event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (first && last && !event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    });
+    this.element<HTMLButtonElement>("#rtt-connect").addEventListener("click", () => {
+      void (this.rttConnected ? this.disconnectRtt() : this.connectRtt());
+    });
+    this.element<HTMLButtonElement>("#rtt-disconnect").addEventListener("click", () => { void this.disconnectRtt(); });
+    this.element<HTMLButtonElement>("#rtt-pause").addEventListener("click", () => { void this.toggleRttCapture(); });
+    this.element<HTMLButtonElement>("#rtt-pause-display").addEventListener("click", () => {
+      this.setRttDisplayPaused(!this.rttDisplayPaused, "manual");
+    });
+    this.element<HTMLButtonElement>("#rtt-clear").addEventListener("click", () => {
+      this.clearRttDisplay();
+      this.showActivity("RTT display cleared. Raw logs were not changed.");
+    });
+    const rttOutput = this.element<HTMLElement>("#rtt-output");
+    rttOutput.addEventListener("wheel", (event) => {
+      if (event.deltaY < 0 && !this.rttDisplayPaused) this.setRttDisplayPaused(true, "scroll");
+    }, { passive: true });
+    rttOutput.addEventListener("scroll", () => {
+      const distance = rttOutput.scrollHeight - rttOutput.scrollTop - rttOutput.clientHeight;
+      if (distance > 24 && !this.rttDisplayPaused) this.setRttDisplayPaused(true, "scroll");
+      else if (distance <= 24 && this.rttPauseReason === "scroll") this.setRttDisplayPaused(false, null);
+    });
+    this.element<HTMLButtonElement>("#rtt-copy-agent").addEventListener("click", () => {
+      const cmd = `hush rtt observe ${this.rttSettings.sessionName} --channel ${this.rttSettings.displayChannel}`;
+      void navigator.clipboard.writeText(cmd).then(() => this.showActivity("Agent RTT command copied."));
+    });
+    for (const field of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(".rtt-config input, .rtt-config select, #rtt-allow-borrow")) {
+      field.addEventListener("input", () => {
+        this.element<HTMLElement>("#rtt-connect-error").hidden = true;
+        this.discovered = null;
+        this.readRttConfig();
+        this.scheduleSave();
+      });
+      field.addEventListener("change", () => {
+        this.element<HTMLElement>("#rtt-connect-error").hidden = true;
+        this.discovered = null;
+        this.readRttConfig();
+        this.scheduleSave();
+        if (field.id === "rtt-channel") {
+          this.clearRttDisplay();
+        }
+        if (field.id === "rtt-elf" && this.rttStatus?.state === "needsImage") {
+          void invoke("set_rtt_elf", { path: this.rttSettings.elf })
+            .catch((e) => this.showActivity(`RTT ELF update failed: ${String(e)}`, true));
+        }
+      });
+    }
     this.element<HTMLInputElement>("#baud-rate").addEventListener("change", (event) => {
       const value = Number((event.currentTarget as HTMLInputElement).value);
       if (Number.isFinite(value) && value > 0) {
-        this.config.serial.baudRate = Math.floor(value);
+        this.serialSettings.baudRate = Math.floor(value);
         this.scheduleSave();
       }
     });
     this.element<HTMLSelectElement>("#port-select").addEventListener("change", (event) => {
       const value = (event.currentTarget as HTMLSelectElement).value;
-      if (this.config.transport === "uart") {
-        this.config.serial.portName = value;
+      if (this.operationBusy || this.connected || this.rttConnected) return;
+      if (this.isAria) {
+        this.config.aria.serial = value;
+        this.bindAriaSelection();
+        void this.switchAriaPins();
+      } else if (this.config.transport === "uart") {
+        this.serialSettings.portName = value;
       } else {
         this.config.hid.path = value;
       }
@@ -411,7 +739,10 @@ class HushApp {
       this.updateConnectionControls();
     });
     this.element<HTMLSelectElement>("#line-ending").addEventListener("change", (event) => {
-      this.config.serial.lineEnding = (event.currentTarget as HTMLSelectElement).value as LineEnding;
+      const value = (event.currentTarget as HTMLSelectElement).value as LineEnding;
+      if (this.isRttMode) this.rttSettings.lineEnding = value;
+      else this.serialSettings.lineEnding = value;
+      this.updateSendControls();
       this.scheduleSave();
     });
     this.element<HTMLButtonElement>("#pause-receive").addEventListener("click", () => {
@@ -437,18 +768,15 @@ class HushApp {
         this.setReceivePaused(false, null);
       }
     });
+    this.element<HTMLSelectElement>("#receive-format").addEventListener("change", (event) => {
+      this.config.ui.receiveFormat = (event.currentTarget as HTMLSelectElement).value === "hex" ? "hex" : "text";
+      this.decoder = new TextDecoder("utf-8", { fatal: false });
+      this.clearTerminalDisplay();
+      this.scheduleSave();
+      this.showActivity(`UART display set to ${this.config.ui.receiveFormat === "hex" ? "Hex" : "Text"}. Display cleared; raw log was not changed.`);
+    });
     this.element<HTMLButtonElement>("#clear-terminal").addEventListener("click", () => {
-      this.terminalText = "";
-      this.pausedText = "";
-      this.terminalPendingText = "";
-      this.terminalNeedsFullRender = true;
-      this.terminalTextNode = null;
-      if (this.terminalRenderTimer !== undefined) {
-        window.cancelAnimationFrame(this.terminalRenderTimer);
-        this.terminalRenderTimer = undefined;
-      }
-      this.updateTerminal();
-      this.updatePauseBanner();
+      this.clearTerminalDisplay();
       this.showActivity("Display cleared. Raw log was not changed.");
     });
     this.element<HTMLButtonElement>("#terminal-theme").addEventListener("click", () => {
@@ -460,6 +788,21 @@ class HushApp {
       void this.sendManual();
     });
     this.element<HTMLInputElement>("#manual-input").addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if ((event.key === "ArrowUp" || event.key === "ArrowDown") &&
+          !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        const input = event.currentTarget as HTMLInputElement;
+        const recalled = this.commandHistory.navigate(
+          event.key === "ArrowUp" ? "previous" : "next", input.value,
+        );
+        if (recalled !== null) {
+          input.value = recalled;
+          input.setSelectionRange(recalled.length, recalled.length);
+          this.updateConnectionControls();
+        }
+        return;
+      }
       if (event.key === "Enter") {
         event.preventDefault();
         void this.sendManual();
@@ -517,6 +860,37 @@ class HushApp {
     });
   }
 
+  private setCommandsVisible(visible: boolean): void {
+    this.commandsVisible = visible;
+    this.element<HTMLElement>("#command-pane").hidden = !visible;
+    this.element<HTMLElement>(".workspace").classList.toggle("commands-open", visible);
+    for (const id of ["#toggle-commands", "#rtt-toggle-commands"]) {
+      const toggle = this.element<HTMLButtonElement>(id);
+      toggle.classList.toggle("active", visible);
+      toggle.setAttribute("aria-expanded", String(visible));
+      toggle.textContent = visible ? "Hide commands" : "Commands";
+    }
+  }
+
+  private openRttDialog(): void {
+    const dialog = this.element<HTMLElement>("#rtt-settings-dialog");
+    if (dialog.hasAttribute("open")) return;
+    // Use an ARIA dialog with a keyboard focus trap and a pointer shade.
+    dialog.setAttribute("open", "");
+    dialog.setAttribute("data-fallback", "");
+    this.element<HTMLElement>("#rtt-dialog-shade").hidden = false;
+    this.element<HTMLButtonElement>("#rtt-close-settings").focus();
+  }
+
+  private closeRttDialog(): void {
+    const dialog = this.element<HTMLElement>("#rtt-settings-dialog");
+    if (!dialog.hasAttribute("open")) return;
+    dialog.removeAttribute("open");
+    dialog.removeAttribute("data-fallback");
+    this.element<HTMLElement>("#rtt-dialog-shade").hidden = true;
+    this.element<HTMLButtonElement>("#rtt-open-settings").focus();
+  }
+
   private async initialize(): Promise<void> {
     if (!isTauriRuntime()) {
       this.showActivity("Browser preview · device backend unavailable");
@@ -525,9 +899,22 @@ class HushApp {
     }
 
     try {
+      const version = await getVersion();
+      this.element<HTMLElement>("#app-version").textContent = `v${version}`;
+    } catch (error) {
+      console.warn("Could not read installed Hush version", error);
+    }
+
+    try {
       this.config = await invoke<AppConfig>("load_app_config");
       this.config.transport ??= "uart";
+      this.activeMode = this.config.consoleMode ?? this.config.transport;
       this.config.hid ??= { path: "" };
+      this.config.ui.receiveFormat = this.config.ui.receiveFormat === "hex" ? "hex" : "text";
+      this.config.rtt = { ...defaultConfig().rtt, ...this.config.rtt };
+      this.config.aria = { ...defaultConfig().aria, ...this.config.aria };
+      this.config.aria.uart = { ...defaultConfig().aria.uart, ...this.config.aria.uart };
+      this.config.aria.rtt = { ...defaultConfig().aria.rtt, ...this.config.aria.rtt };
       if (!Array.isArray(this.config.slots) || this.config.slots.length === 0) {
         this.config.slots = defaultConfig().slots;
       }
@@ -540,11 +927,123 @@ class HushApp {
       this.showActivity(String(error), true);
     }
     await this.refreshPorts();
+    await this.refreshRttProbes();
+    if (!this.isAria) await this.refreshAriaProbes();
+    window.setInterval(() => { if (this.rttConnected) void this.refreshRttStatus(); }, 2000);
+  }
+
+
+  private async selectMode(mode: ConsoleMode): Promise<void> {
+    if (this.operationBusy) return;
+    if (this.connected && mode !== this.serialOwner && mode !== "rtt") return;
+    if (this.rttConnected && ((mode === "aria" && this.rttOwner !== "aria") || (mode === "rtt" && this.rttOwner === "aria"))) return;
+    this.closeRttDialog();
+    this.activeMode = mode;
+    this.config.consoleMode = mode;
+    if (mode === "uart" || mode === "hid") this.config.transport = mode;
+    if (mode === "aria") { this.config.transport = "uart"; this.bindAriaSelection(); }
+    this.discovered = null;
+    this.applyConfigToControls(); this.scheduleSave();
+    await this.refreshPorts();
+    if (mode === "aria") await this.switchAriaPins();
+  }
+
+  private selectedAria(): AriaProbe | undefined { return this.ariaProbes.find((p) => p.serial === this.config.aria.serial); }
+
+  private bindAriaSelection(): void {
+    const probe = this.selectedAria();
+    this.config.aria.rtt.probe = probe?.selector ?? "";
+    if (probe && !probe.ports.some((p) => p.portName === this.config.aria.uart.portName)) this.config.aria.uart.portName = probe.ports.length === 1 ? probe.ports[0].portName : "";
+    if (!probe) this.config.aria.uart.portName = "";
+    this.ariaStatusEpoch++;
+    this.ariaStatus = null; this.discovered = null;
+    if (this.isAria) this.applyConfigToControls();
+    this.updateAriaControls();
+  }
+
+  private async refreshAriaProbes(): Promise<void> {
+    if (!isTauriRuntime()) { this.updateAriaControls(); return; }
+    try {
+      this.ariaProbes = await invoke<AriaProbe[]>("aria_probes");
+      if (!this.config.aria.serial && this.ariaProbes.length === 1) this.config.aria.serial = this.ariaProbes[0].serial;
+      this.bindAriaSelection(); await this.refreshAriaStatus(); this.scheduleSave();
+    } catch (error) { this.ariaProbes = []; this.bindAriaSelection(); this.showActivity(`Aria discovery failed: ${String(error)}`, true); }
+  }
+
+  private async refreshAriaStatus(): Promise<void> {
+    const serial = this.config.aria.serial;
+    const epoch = this.ariaStatusEpoch;
+    if (!isTauriRuntime() || !serial) return;
+    try {
+      const status = await invoke<AriaStatus>("aria_status", { serial });
+      if (this.config.aria.serial !== serial || this.ariaStatusEpoch !== epoch) return;
+      this.ariaStatus = status;
+    } catch (error) {
+      if (this.config.aria.serial !== serial || this.ariaStatusEpoch !== epoch) return;
+      this.ariaStatus = null; if (this.isAria) this.showActivity(`Aria status failed: ${String(error)}`, true);
+    }
+    this.updateAriaControls();
+  }
+
+  private updateAriaControls(): void {
+    if (this.isAria) this.renderPortOptions();
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-aria-mode]")) {
+      const active = button.dataset.ariaMode === this.config.aria.mode;
+      button.classList.toggle("active", active); button.setAttribute("aria-pressed", String(active));
+      button.disabled = this.operationBusy || this.connected || (this.rttConnected && this.rttOwner === "aria");
+    }
+    const label = this.element<HTMLElement>("#aria-status");
+    label.textContent = this.operationBusy ? "Connecting / switching…" : this.ariaStatus
+      ? `Probe ${this.ariaStatus.mode.toUpperCase()} · ${this.ariaStatus.firmware}${this.ariaStatus.pending || this.ariaStatus.dtr ? " · in use" : ""}`
+      : this.config.aria.serial ? "Probe state unknown" : "Probe not selected";
+    if (this.isAria) this.element<HTMLButtonElement>("#refresh-ports").disabled = this.operationBusy;
+    this.element<HTMLSelectElement>("#rtt-probe").disabled = this.isAria || this.rttConnected || this.operationBusy;
+    this.element<HTMLSelectElement>("#rtt-protocol").disabled = this.isAria || this.rttConnected || this.operationBusy;
+  }
+
+  private async switchAriaPins(): Promise<void> {
+    if (!this.isAria || this.operationBusy || this.connected || this.rttConnected || !isTauriRuntime() || !this.selectedAria()) return;
+    const serial = this.config.aria.serial;
+    const mode = this.config.aria.mode === "uart" ? "uart" : "swd";
+    this.ariaStatusEpoch++;
+    this.operationBusy = true; this.applyTransportControls(); this.updateConnectionControls();
+    try {
+      this.ariaStatus = await invoke<AriaStatus>("aria_set_mode", { serial, mode });
+      if (this.ariaStatus.mode !== mode || this.ariaStatus.pending || this.ariaStatus.result !== "ok") throw new Error("Probe mode readback mismatch");
+      this.showActivity(`Aria ${this.ariaStatus.mode.toUpperCase()} verified. Target pin routing is configured on the board.`);
+    } catch (error) { this.ariaStatus = null; this.showActivity(`Aria switch failed: ${String(error)}`, true); }
+    finally { this.operationBusy = false; this.applyTransportControls(); this.updateConnectionControls(); }
+  }
+
+  private buildRttConfig(): Record<string, unknown> {
+    const r = this.rttSettings;
+    const scanStart = !r.autoScan && r.scanAddress ? Number(r.scanAddress) : null;
+    if (scanStart !== null && (!Number.isSafeInteger(scanStart) || scanStart < 0)) throw new Error("RTT address must be a valid integer");
+    if (!Number.isInteger(r.pollMs) || r.pollMs < 1 || r.pollMs > 1000) throw new Error("Polling interval must be 1 to 1000 ms");
+    return { sessionName: r.sessionName, probe: r.probe, chip: r.chip,
+      targetYaml: r.targetYaml || null, elf: r.elf || null, scanStart, autoScan: r.autoScan,
+      pollMs: r.pollMs, protocol: this.isAria ? "swd" : r.protocol, speedKhz: r.speedKhz, allowBorrow: r.allowBorrow };
+  }
+
+  private async discoverRtt(): Promise<void> {
+    if (this.operationBusy || this.rttConnected) return;
+    this.readRttConfig(); this.operationBusy = true; this.updateRttControls(); this.applyTransportControls();
+    this.element<HTMLElement>("#rtt-discovery").textContent = "Discovering…";
+    try {
+      this.discovered = await invoke<RttDiscovery>("discover_rtt", { config: this.buildRttConfig(), ariaSerial: this.isAria ? this.config.aria.serial : null });
+      this.showActivity(`RTT found at 0x${this.discovered.address.toString(16)} · ${this.discovered.source}`);
+    } catch (error) {
+      this.discovered = null;
+      const message = this.element<HTMLElement>("#rtt-connect-error"); message.hidden = false;
+      message.textContent = `Discovery failed: ${String(error)}. Check SWD wiring and target pin routing.`;
+    } finally { this.operationBusy = false; this.updateRttControls(); this.applyTransportControls(); void this.refreshAriaStatus(); }
   }
 
   private applyConfigToControls(): void {
-    this.element<HTMLInputElement>("#baud-rate").value = String(this.config.serial.baudRate);
-    this.element<HTMLSelectElement>("#line-ending").value = this.config.serial.lineEnding;
+    this.element<HTMLSelectElement>("#receive-format").value = this.config.ui.receiveFormat;
+    this.applyRttConfig();
+    this.element<HTMLInputElement>("#baud-rate").value = String(this.serialSettings.baudRate);
+    this.element<HTMLSelectElement>("#line-ending").value = this.serialSettings.lineEnding;
     this.element<HTMLInputElement>("#bank-name").value = this.config.commandBankName;
     this.element<HTMLSelectElement>("#gain-mid").value = String(this.config.ui.dm30GainMid);
     this.element<HTMLInputElement>("#gain-slider").value = String(this.config.ui.dm30GainDb);
@@ -559,17 +1058,344 @@ class HushApp {
     this.updateConnectionControls();
   }
 
+  private applyRttConfig(): void {
+    const rtt = this.rttSettings;
+    const values: Record<string, string> = {
+      "rtt-session": rtt.sessionName, "rtt-chip": rtt.chip,
+      "rtt-yaml": rtt.targetYaml, "rtt-elf": rtt.elf,
+      "rtt-address": rtt.scanAddress, "rtt-address-mode": rtt.autoScan ? "auto" : "manual", "rtt-poll": String(rtt.pollMs), "rtt-speed": String(rtt.speedKhz),
+      "rtt-protocol": rtt.protocol, "rtt-channel": String(rtt.displayChannel),
+      "rtt-format": rtt.displayFormat,
+    };
+    for (const [id, value] of Object.entries(values)) {
+      const field = this.element<HTMLInputElement | HTMLSelectElement>(`#${id}`);
+      field.value = value;
+    }
+    this.element<HTMLInputElement>("#rtt-allow-borrow").checked = rtt.allowBorrow;
+    this.element<HTMLDetailsElement>("#rtt-advanced").open =
+      !!(rtt.targetYaml || rtt.scanAddress || rtt.protocol === "jtag");
+    this.renderRttProbes();
+    this.updateRttControls();
+  }
+
+  private readRttConfig(): void {
+    const val = (id: string) => this.element<HTMLInputElement | HTMLSelectElement>(`#${id}`).value.trim();
+    this.rttSettings = {
+      sessionName: val("rtt-session"), probe: val("rtt-probe"), chip: val("rtt-chip"),
+      targetYaml: val("rtt-yaml"), elf: val("rtt-elf"), scanAddress: val("rtt-address"),
+      autoScan: val("rtt-address-mode") === "auto", pollMs: Number(val("rtt-poll")),
+      protocol: val("rtt-protocol") as "swd" | "jtag",
+      speedKhz: Number(val("rtt-speed")) || 1000,
+      allowBorrow: this.element<HTMLInputElement>("#rtt-allow-borrow").checked,
+      displayChannel: Number(val("rtt-channel")) || 0,
+      displayFormat: val("rtt-format") as "text" | "bytes",
+      inputChannel: this.rttSettings.inputChannel,
+      lineEnding: this.rttSettings.lineEnding,
+    };
+    this.updateRttControls();
+  }
+
+  private async refreshRttProbes(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      this.rttProbes = await invoke<RttProbe[]>("rtt_probes");
+      this.renderRttProbes();
+    } catch (error) { this.showActivity(`RTT probe scan failed: ${String(error)}`, true); }
+  }
+
+  private renderRttProbes(): void {
+    const select = this.element<HTMLSelectElement>("#rtt-probe");
+    select.replaceChildren();
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = isTauriRuntime() && this.rttProbes.length === 0
+      ? "No probes found"
+      : "Select a probe";
+    select.append(empty);
+    if (this.rttSettings.probe && !this.rttProbes.some((p) => p.selector === this.rttSettings.probe)) {
+      const stale = document.createElement("option");
+      stale.value = this.rttSettings.probe;
+      stale.textContent = `${this.rttSettings.probe} · unavailable`;
+      select.append(stale);
+    }
+    for (const probe of this.rttProbes) {
+      const option = document.createElement("option");
+      option.value = probe.selector;
+      option.textContent = probe.displayName;
+      select.append(option);
+    }
+    select.value = this.rttSettings.probe;
+  }
+
+  private updateRttControls(): void {
+    const state = this.rttStatus?.state ?? "stopped";
+    const hasTarget = !!(this.rttSettings.autoScan || this.rttSettings.elf || this.rttSettings.scanAddress);
+    const ready = !!(this.rttSettings.sessionName && this.rttSettings.probe && this.rttSettings.chip && hasTarget);
+    this.element<HTMLElement>("#rtt-manual-address").hidden = this.rttSettings.autoScan;
+    this.element<HTMLButtonElement>("#rtt-discover").disabled = !ready || this.rttConnected || this.operationBusy || !isTauriRuntime();
+    this.element<HTMLElement>("#rtt-discovery").textContent = this.discovered ? `0x${this.discovered.address.toString(16)} · ${this.discovered.source}` : "No address discovered";
+    const connect = this.element<HTMLButtonElement>("#rtt-connect");
+    connect.textContent = this.rttConnected ? "Disconnect RTT" : "Connect RTT";
+    connect.disabled = this.rttConnected
+      ? state === "leased" || state === "releasing"
+      : !ready || !isTauriRuntime();
+    connect.disabled ||= this.operationBusy;
+    connect.classList.toggle("disconnect-button", this.rttConnected);
+    const hint = this.element<HTMLElement>("#rtt-connect-hint");
+    hint.textContent = !isTauriRuntime()
+      ? "Open the desktop app to connect a probe."
+      : this.rttConnected
+        ? state === "leased" || state === "releasing"
+          ? "Probe is on loan. Disconnect after it is returned."
+          : "RTT keeps capturing when another console mode is selected."
+        : !this.rttSettings.probe
+          ? "Select a probe to continue."
+          : !this.rttSettings.chip
+            ? "Enter the target chip to continue."
+            : !hasTarget
+              ? "Choose an ELF, enable automatic discovery, or enter an address."
+              : !this.rttSettings.sessionName
+                ? "Name the session to continue."
+                : "Ready to connect. Agents can observe this session.";
+    this.element<HTMLButtonElement>("#rtt-copy-agent").disabled = !this.rttConnected;
+    this.element<HTMLButtonElement>("#rtt-browse-elf").disabled = !isTauriRuntime();
+    const pause = this.element<HTMLButtonElement>("#rtt-pause");
+    pause.textContent = this.rttConnected && state === "stopped" ? "Resume capture" : "Pause capture";
+    pause.disabled = !this.rttConnected || state === "leased" || state === "releasing" || state === "needsImage";
+    for (const field of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(".rtt-config input, .rtt-config select, #rtt-allow-borrow")) {
+      if (field.id !== "rtt-channel" && field.id !== "rtt-format" && field.id !== "rtt-elf") {
+        field.disabled = this.rttConnected || this.operationBusy || (this.isAria && (field.id === "rtt-probe" || field.id === "rtt-protocol"));
+      }
+    }
+  }
+
+  private async connectRtt(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    if (this.operationBusy) return;
+    this.readRttConfig();
+    const r = this.rttSettings;
+    this.operationBusy = true; this.applyTransportControls();
+    const channel = new Channel<RttEvent>();
+    channel.onmessage = (event) => this.handleRttEvent(event);
+    this.rttChannel = channel;
+    const button = this.element<HTMLButtonElement>("#rtt-connect");
+    button.disabled = true;
+    try {
+      this.rttOwner = this.isAria ? "aria" : "rtt";
+      this.rttStatus = await invoke<RttStatus>("connect_rtt", {
+        config: this.buildRttConfig(), ariaSerial: this.isAria ? this.config.aria.serial : null, onEvent: channel,
+      });
+      this.rttConnected = true;
+      this.clearRttDisplay();
+      this.setRttDisplayPaused(false, null);
+      this.updateRttStatus();
+      this.closeRttDialog();
+      this.element<HTMLElement>("#rtt-connect-error").hidden = true;
+      this.showActivity(`RTT session ${r.sessionName} opened. Agent observation is available.`);
+      this.scheduleSave();
+    } catch (error) {
+      this.rttChannel = null;
+      this.showActivity(`RTT connect failed: ${String(error)}`, true);
+      const message = this.element<HTMLElement>("#rtt-connect-error");
+      message.textContent = `Connection failed: ${String(error)}`;
+      message.hidden = false;
+    } finally { this.operationBusy = false; this.updateRttControls(); this.updateAriaControls(); this.applyTransportControls(); void this.refreshAriaStatus(); }
+  }
+
+  private async disconnectRtt(): Promise<void> {
+    try {
+      await invoke("disconnect_rtt");
+      this.rttConnected = false;
+      this.rttOwner = null;
+      this.rttStatus = null;
+      if (this.rttChannel) this.rttChannel.onmessage = () => undefined;
+      this.rttChannel = null;
+      this.updateRttStatus();
+    } catch (error) { this.showActivity(`RTT disconnect failed: ${String(error)}`, true); }
+    this.updateRttControls(); this.updateAriaControls(); this.applyTransportControls();
+  }
+
+  private async toggleRttCapture(): Promise<void> {
+    try {
+      this.rttStatus = await invoke<RttStatus>(this.rttStatus?.state === "stopped" ? "resume_rtt" : "pause_rtt");
+      this.updateRttStatus();
+    } catch (error) { this.showActivity(`RTT control failed: ${String(error)}`, true); }
+  }
+
+  private async refreshRttStatus(): Promise<void> {
+    try {
+      this.rttStatus = await invoke<RttStatus | null>("rtt_status");
+      this.updateRttStatus();
+    } catch { /* Window may be closing. */ }
+  }
+
+  private updateRttStatus(): void {
+    const status = this.rttStatus;
+    if (status?.address !== null && status?.address !== undefined) this.discovered = { address: status.address, source: status.addressSource ?? "RTT", channels: [] };
+    const label = this.element<HTMLElement>("#rtt-status");
+    label.textContent = status
+      ? status.borrower
+        ? `${status.state} · ${status.borrower} · ${status.reason ?? "probe operation"}`
+        : `${status.state} · ${status.observers} Agent viewer${status.observers === 1 ? "" : "s"}`
+      : "Disconnected";
+    label.title = label.textContent;
+    this.element<HTMLElement>("#rtt-empty-state").hidden =
+      this.rttConnected || this.rttText.length > 0;
+    const loaned = status?.state === "leased" || status?.state === "releasing";
+    const rttConnection = this.element<HTMLElement>(".rtt-connection-status");
+    rttConnection.classList.toggle("connected", this.rttConnected && status?.state === "live");
+    rttConnection.classList.toggle("loaned", loaned);
+    const indicator = this.element<HTMLElement>("#rtt-tab-indicator");
+    indicator.classList.toggle("active", this.rttConnected && !loaned);
+    indicator.classList.toggle("loaned", loaned);
+    const disconnect = this.element<HTMLButtonElement>("#rtt-disconnect");
+    disconnect.hidden = !this.rttConnected;
+    disconnect.disabled = loaned;
+    this.updateRttControls();
+    this.updateSendControls();
+  }
+
+  private handleRttEvent(event: RttEvent): void {
+    if (event.kind === "tx") {
+      if (event.message === "agent" && event.dataBase64) {
+        const bytes = Uint8Array.from(atob(event.dataBase64), c => c.charCodeAt(0));
+        this.appendRttText(`\n[TX · Agent · RTT down ${event.channel}] ${new TextDecoder().decode(bytes)}\n`);
+      }
+      return;
+    }
+    if (event.kind === "channel" && event.channel !== null) {
+      const select = this.element<HTMLSelectElement>("#rtt-channel");
+      if (![...select.options].some((o) => o.value === String(event.channel))) {
+        const option = document.createElement("option");
+        option.value = String(event.channel);
+        option.textContent = `${event.channel}${event.message ? ` · ${event.message}` : ""}`;
+        select.append(option);
+      }
+      select.value = String(this.captureSettings.displayChannel);
+      return;
+    }
+    if (event.kind === "data" && event.channel === this.captureSettings.displayChannel && event.dataBase64) {
+      const binary = atob(event.dataBase64);
+      if (this.captureSettings.displayFormat === "bytes") {
+        this.appendRttText(`[${new Date(event.timeMs).toLocaleTimeString()}] ${binary.length} bytes · channel ${event.channel}\n`);
+      } else {
+        let decoder = this.rttDecoders.get(event.channel);
+        if (!decoder) { decoder = new TextDecoder(); this.rttDecoders.set(event.channel, decoder); }
+        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+        this.appendRttText(decoder.decode(bytes, { stream: true }));
+      }
+      return;
+    }
+    if (event.kind !== "data") {
+      this.appendRttText(`\n[Hush RTT] ${event.kind}${event.message ? ` · ${event.message}` : ""}\n`);
+      void this.refreshRttStatus();
+    }
+  }
+
+  private appendRttText(text: string): void {
+    this.rttPending += text;
+    if (this.rttDisplayPaused) {
+      this.rttPending = this.rttPending.slice(-150_000);
+      this.updateRttPauseBanner();
+      return;
+    }
+    this.scheduleRttRender();
+  }
+
+  private setRttDisplayPaused(paused: boolean, reason: PauseReason): void {
+    this.rttDisplayPaused = paused;
+    this.rttPauseReason = paused ? reason : null;
+    if (paused && this.rttRenderTimer !== undefined) {
+      window.clearTimeout(this.rttRenderTimer);
+      this.rttRenderTimer = undefined;
+    }
+    const button = this.element<HTMLButtonElement>("#rtt-pause-display");
+    button.textContent = paused ? "Resume display" : "Pause display";
+    button.classList.toggle("active", paused);
+    this.updateRttPauseBanner();
+    if (!paused) this.scheduleRttRender();
+  }
+
+  private updateRttPauseBanner(): void {
+    this.element<HTMLElement>("#rtt-pause-banner").hidden = !this.rttDisplayPaused;
+    this.element<HTMLElement>("#rtt-pause-reason").textContent =
+      this.rttPauseReason === "scroll" ? "Scrolled up · display paused" : "Display paused";
+    this.element<HTMLElement>("#rtt-paused-size").textContent = this.rttDisplayPaused
+      ? `· ${this.formatBytes(new Blob([this.rttPending]).size)} buffered for display (latest 150k characters)`
+      : "";
+  }
+
+  private clearRttDisplay(): void {
+    if (this.rttRenderTimer !== undefined) window.clearTimeout(this.rttRenderTimer);
+    this.rttRenderTimer = undefined;
+    this.rttText = "";
+    this.rttPending = "";
+    this.rttAnsi.reset();
+    this.element<HTMLElement>("#rtt-output").replaceChildren();
+    // Clearing removes the scrollback; manual pauses remain under user control.
+    if (this.rttPauseReason === "scroll") this.setRttDisplayPaused(false, null);
+    this.updateRttPauseBanner();
+    this.updateRttStatus();
+  }
+
+  private scheduleRttRender(): void {
+    if (this.rttDisplayPaused) return;
+    if (this.rttRenderTimer !== undefined) return;
+    this.rttRenderTimer = window.setTimeout(() => {
+      this.rttRenderTimer = undefined;
+      const fullText = this.rttText + this.rttPending;
+      const trimmed = fullText.length > 150_000;
+      this.rttText = fullText.slice(-150_000);
+      const pending = this.rttPending;
+      this.rttPending = "";
+      const output = this.element<HTMLElement>("#rtt-output");
+      if (trimmed) {
+        output.replaceChildren();
+        this.rttAnsi.reset();
+        this.rttAnsi.append(output, this.rttText);
+      } else {
+        this.rttAnsi.append(output, pending);
+      }
+      output.scrollTop = output.scrollHeight;
+      this.element<HTMLElement>("#rtt-empty-state").hidden = this.rttConnected || this.rttText.length > 0;
+    }, 100);
+  }
+
   private applyTransportControls(): void {
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(".transport-option")) {
-      const active = button.dataset.transport === this.config.transport;
+      const mode = button.dataset.transport as ConsoleMode;
+      const active = mode === this.activeMode;
       button.classList.toggle("active", active);
       button.setAttribute("aria-pressed", String(active));
-      button.disabled = this.connected;
+      button.disabled = this.operationBusy || (this.connected && mode !== this.serialOwner && mode !== "rtt") ||
+        (this.rttConnected && ((mode === "aria" && this.rttOwner !== "aria") || (mode === "rtt" && this.rttOwner === "aria")));
     }
+    const rttMode = this.isRttMode;
+    this.element<HTMLElement>(".aria-toolbar").hidden = !this.isAria;
+    this.element<HTMLElement>(".device-toolbar").hidden = rttMode;
+    this.element<HTMLElement>(".device-picker").hidden = rttMode && !this.isAria;
+    this.element<HTMLElement>(".rtt-toolbar").hidden = !rttMode;
+    this.element<HTMLElement>(".rtt-workspace").hidden = !rttMode;
+    this.element<HTMLElement>(".workspace").classList.toggle("rtt-mode", rttMode);
+    const sendBar = this.element<HTMLElement>(".manual-send-bar");
+    const sendParent = this.element<HTMLElement>(rttMode ? ".rtt-console" : ".terminal-pane");
+    if (sendBar.parentElement !== sendParent) {
+      if (rttMode) sendParent.insertBefore(sendBar, this.element<HTMLElement>(".rtt-share-bar"));
+      else sendParent.append(sendBar);
+    }
+    this.element<HTMLElement>("#rtt-input-channel-field").hidden = !rttMode;
+    this.element<HTMLSelectElement>("#line-ending").value = rttMode ? this.rttSettings.lineEnding : this.serialSettings.lineEnding;
+    this.updateDm30QuickControls();
+    this.updateSendControls();
+    this.element<HTMLElement>(".app-shell").classList.toggle("rtt-active", rttMode);
+    this.element<HTMLElement>(".app-shell").classList.toggle("aria-active", this.isAria);
+    this.element<HTMLElement>("#rtt-log-note").hidden = !rttMode;
     const isUart = this.config.transport === "uart";
-    this.element<HTMLElement>("#device-field-label").textContent = isUart ? "Port" : "HID";
+    this.element<HTMLElement>("#receive-format-field").hidden = !isUart;
+    this.element<HTMLElement>("#device-field-label").textContent = this.isAria ? "Aria" : isUart ? "Port" : "HID";
     this.element<HTMLElement>(".baud-field").hidden = !isUart;
     this.element<HTMLElement>(".framing-badge").hidden = !isUart;
+    this.updateAriaControls();
   }
 
   private migrateDm30FriendlyNames(): boolean {
@@ -627,23 +1453,27 @@ class HushApp {
     const refresh = this.element<HTMLButtonElement>("#refresh-ports");
     refresh.classList.add("spinning");
     try {
+      if (this.isAria) {
+        await this.refreshAriaProbes();
+        return;
+      }
       if (this.config.transport === "uart") {
         this.ports = await invoke<PortInfo[]>("serial_ports");
-        const saved = this.config.serial.portName;
+        const saved = this.serialSettings.portName;
         if (saved.startsWith("/dev/tty.")) {
           const callout = saved.replace("/dev/tty.", "/dev/cu.");
           if (this.ports.some((port) => port.portName === callout)) {
-            this.config.serial.portName = callout;
+            this.serialSettings.portName = callout;
             this.scheduleSave();
           }
         }
         if (saved && !this.ports.some((port) => port.portName === saved)) {
-          if (!this.config.serial.portName.startsWith("/dev/cu.")) {
-            this.config.serial.portName = "";
+          if (!this.serialSettings.portName.startsWith("/dev/cu.")) {
+            this.serialSettings.portName = "";
           }
         }
-        if (!this.config.serial.portName && this.ports.length === 1) {
-          this.config.serial.portName = this.ports[0].portName;
+        if (!this.isAria && !this.serialSettings.portName && this.ports.length === 1) {
+          this.serialSettings.portName = this.ports[0].portName;
         }
         this.showActivity(
           this.ports.length === 0
@@ -680,6 +1510,19 @@ class HushApp {
   private renderPortOptions(): void {
     const select = this.element<HTMLSelectElement>("#port-select");
     select.replaceChildren();
+    if (this.isAria) {
+      select.append(new Option(this.ariaProbes.length ? "Select Aria probe" : "No Aria probes found", ""));
+      for (const probe of this.ariaProbes) {
+        const ports = probe.ports.map((p) => p.portName).join(", ");
+        const label = `${probe.displayName} · ${ports || "No UART port"}`;
+        const option = new Option(label, probe.serial);
+        option.title = label;
+        select.add(option);
+      }
+      select.value = this.config.aria.serial;
+      select.disabled = this.operationBusy || this.connected || this.rttConnected;
+      return;
+    }
     const placeholder = document.createElement("option");
     placeholder.value = "";
     const isUart = this.config.transport === "uart";
@@ -699,7 +1542,7 @@ class HushApp {
       option.textContent = device.displayName;
       select.append(option);
     }
-    select.value = isUart ? this.config.serial.portName : this.config.hid.path;
+    select.value = isUart ? this.serialSettings.portName : this.config.hid.path;
     select.disabled = this.connected;
   }
 
@@ -709,7 +1552,7 @@ class HushApp {
       return;
     }
     const selectedPath = this.config.transport === "uart"
-      ? this.config.serial.portName
+      ? this.serialSettings.portName
       : this.config.hid.path;
     if (!selectedPath) {
       this.showActivity(
@@ -724,18 +1567,21 @@ class HushApp {
     const channel = new Channel<SerialUiEvent>();
     channel.onmessage = (event) => this.handleSerialEvent(event);
     this.transportChannel = channel;
-    this.setConnectingState(true);
+    if (this.operationBusy) return;
+    this.operationBusy = true;
+    this.setConnectingState(true); this.applyTransportControls();
     try {
       this.connectionInfo = this.config.transport === "uart"
         ? await invoke<ConnectionInfo>("connect_serial", {
             settings: {
-              portName: this.config.serial.portName,
-              baudRate: this.config.serial.baudRate,
+              portName: this.serialSettings.portName,
+              baudRate: this.serialSettings.baudRate,
               dataBits: 8,
               stopBits: 1,
               parity: "none",
               flowControl: "none",
             },
+            ariaSerial: this.isAria ? this.config.aria.serial : null,
             onEvent: channel,
           })
         : await invoke<ConnectionInfo>("connect_hid", {
@@ -743,6 +1589,7 @@ class HushApp {
             onEvent: channel,
           });
       this.connected = true;
+      this.serialOwner = this.isAria ? "aria" : this.config.transport;
       this.updateConnectionControls();
       this.updateConnectionStatus();
       this.element<HTMLElement>("#port-detail").textContent = this.connectionInfo.detail;
@@ -760,6 +1607,7 @@ class HushApp {
       this.transportChannel = null;
       this.showActivity(`Connect failed: ${String(error)}`, true);
     } finally {
+      this.operationBusy = false; this.updateConnectionControls(); this.updateAriaControls(); void this.refreshAriaStatus();
       this.setConnectingState(false);
     }
   }
@@ -784,7 +1632,9 @@ class HushApp {
       case "rx": {
         const bytes = new Uint8Array(event.bytes);
         this.rxBytes += bytes.byteLength;
-        const text = this.decoder.decode(bytes, { stream: true });
+        const text = this.config.transport === "uart" && this.config.ui.receiveFormat === "hex"
+          ? formatHexBytes(bytes)
+          : this.decoder.decode(bytes, { stream: true });
         this.appendTerminal(text);
         this.updateTrafficStats();
         break;
@@ -802,6 +1652,7 @@ class HushApp {
 
   private markDisconnected(message: string): void {
     this.connected = false;
+    this.serialOwner = null;
     if (this.transportChannel) {
       this.transportChannel.onmessage = () => undefined;
     }
@@ -840,24 +1691,53 @@ class HushApp {
     connect.textContent = this.connected ? "Disconnect" : "Connect";
     connect.classList.toggle("disconnect-button", this.connected);
     const selectedDevice = this.config.transport === "uart"
-      ? this.config.serial.portName
+      ? this.serialSettings.portName
       : this.config.hid.path;
-    connect.disabled = !this.connected && !selectedDevice;
-    this.element<HTMLInputElement>("#baud-rate").disabled = this.connected;
+    connect.disabled = this.operationBusy || (!this.connected && (!selectedDevice || (this.isAria && !this.config.aria.serial)));
+    this.element<HTMLInputElement>("#baud-rate").disabled = this.connected || this.operationBusy;
+    this.updateSendControls();
+  }
+
+  private rttInputUnavailable(): string | null {
+    if (!this.rttConnected) return "Connect RTT to use shell input";
+    if (this.rttStatus?.state !== "live" || this.rttStatus.borrower) return `Shell input unavailable · RTT ${this.rttStatus?.state ?? "disconnected"}`;
+    if (!(this.rttStatus.downChannels ?? []).some(ch => ch.number === this.rttSettings.inputChannel)) return "Target has no selected RTT down channel";
+    return null;
+  }
+
+  private updateSendControls(): void {
+    const rtt = this.isRttMode;
+    const channels = this.rttStatus?.downChannels ?? [];
+    const channelSelect = this.element<HTMLSelectElement>("#rtt-input-channel");
+    channelSelect.replaceChildren();
+    for (const channel of channels) {
+      const option = document.createElement("option");
+      option.value = String(channel.number);
+      option.textContent = `Down ${channel.number}${channel.name ? ` · ${channel.name}` : ""}`;
+      channelSelect.append(option);
+    }
+    if (rtt && channels.length && !channels.some(ch => ch.number === this.rttSettings.inputChannel)) {
+      this.rttSettings.inputChannel = channels[0].number;
+    }
+    channelSelect.value = String(this.rttSettings.inputChannel);
+    channelSelect.disabled = this.sendBusy || this.rttStatus?.state !== "live" || !channels.length;
+    const unavailable = rtt ? this.rttInputUnavailable() : this.connected ? null : `Connect ${this.transportLabel()} to send`;
+    const ready = !unavailable && !this.sendBusy;
+    this.element<HTMLElement>("#rtt-input-hint").textContent = unavailable ?? `Shell input · RTT down channel ${this.rttSettings.inputChannel}`;
     const manualInput = this.element<HTMLInputElement>("#manual-input");
+    manualInput.placeholder = rtt ? "RTT shell command… (↑/↓ history)" : "Type a command… (↑/↓ history)";
+    manualInput.title = unavailable ?? "Enter to send; Up and Down browse history";
     this.element<HTMLButtonElement>("#manual-send").disabled =
-      !this.connected || manualInput.value.trim().length === 0;
+      !ready || (!manualInput.value.trim() && !(rtt && this.rttSettings.lineEnding !== "none"));
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(".slot-send")) {
       const row = button.closest<HTMLElement>(".command-row");
       const value = row?.querySelector<HTMLInputElement>(".slot-value")?.value ?? "";
       const hidPowerUnsupported =
-        this.config.transport === "hid" && this.isDm30PowerCommand(value);
-      button.disabled = !this.connected || value.trim().length === 0 || hidPowerUnsupported;
+        !rtt && this.config.transport === "hid" && this.isDm30PowerCommand(value);
+      button.disabled = !ready || value.trim().length === 0 || hidPowerUnsupported;
       button.title = hidPowerUnsupported
         ? "Power on is UART/shell only; USB HID exists after the unit is powered"
-        : this.connected
-          ? `Send via ${this.transportLabel()}`
-          : `Connect ${this.transportLabel()} to send`;
+        : unavailable ?? (rtt ? `Send via RTT down channel ${this.rttSettings.inputChannel}` : `Send via ${this.transportLabel()}`);
       row?.classList.toggle("transport-unsupported", hidPowerUnsupported);
     }
     this.element<HTMLButtonElement>("#silence-uart-reports").disabled = !this.connected;
@@ -1017,9 +1897,10 @@ class HushApp {
   private async sendSlot(slot: CommandSlot, row: HTMLElement): Promise<void> {
     if (!slot.value.trim()) return;
     row.classList.remove("invalid");
+    const rtt = this.isRttMode;
     try {
       const count = await this.send(slot.mode, slot.value);
-      this.appendTerminal(`\n[TX · ${slot.name || "Command"}] ${this.txPreview(slot.mode, slot.value)}\n`);
+      this.appendSentText(`\n[TX · ${slot.name || "Command"}] ${this.txPreview(slot.mode, slot.value)}\n`, rtt);
       row.classList.add("sent");
       window.setTimeout(() => row.classList.remove("sent"), 500);
       this.showActivity(`${slot.name || "Command"} sent · ${count} B`);
@@ -1031,11 +1912,14 @@ class HushApp {
 
   private async sendManual(): Promise<void> {
     const input = this.element<HTMLInputElement>("#manual-input");
-    if (!input.value.trim()) return;
+    const command = input.value;
+    const rtt = this.isRttMode;
+    if (!command.trim() && !(rtt && this.rttSettings.lineEnding !== "none")) return;
     try {
-      const count = await this.send("text", input.value);
-      this.appendTerminal(`\n[TX] ${input.value}\n`);
-      input.value = "";
+      const count = await this.send("text", command);
+      this.commandHistory.record(command);
+      this.appendSentText(`\n[TX] ${command}\n`, rtt);
+      if (input.value === command) input.value = "";
       this.updateConnectionControls();
       this.showActivity(`Manual command sent · ${count} B`);
     } catch (error) {
@@ -1098,7 +1982,7 @@ class HushApp {
 
   private updateDm30QuickControls(): void {
     const isDm30 = this.config.commandBankName.trim().toUpperCase() === "DM30";
-    this.element<HTMLElement>("#dm30-quick-controls").hidden = !isDm30;
+    this.element<HTMLElement>("#dm30-quick-controls").hidden = !isDm30 || this.isRttMode;
   }
 
   private populateDm30AlgorithmOptions(): void {
@@ -1164,7 +2048,7 @@ class HushApp {
         request: {
           transport: this.config.transport,
           commands,
-          lineEnding: this.config.serial.lineEnding,
+          lineEnding: this.serialSettings.lineEnding,
           delayMs: 20,
         },
       });
@@ -1221,21 +2105,47 @@ class HushApp {
 
   private async send(mode: PayloadMode, value: string): Promise<number> {
     if (!isTauriRuntime()) throw new Error("Device backend is unavailable in browser preview.");
-    const count = await invoke<number>("send_payload", {
-      request: {
-        transport: this.config.transport,
-        mode,
-        value,
-        lineEnding: this.config.serial.lineEnding,
-      },
-    });
-    this.txBytes += count;
-    this.updateTrafficStats();
-    return count;
+    if (this.sendBusy) throw new Error("A command is already being sent.");
+    const rtt = this.isRttMode;
+    if (rtt && this.rttInputUnavailable()) throw new Error(this.rttInputUnavailable()!);
+    this.sendBusy = true;
+    this.updateSendControls();
+    try {
+      const count = await invoke<number>(rtt ? "send_rtt_payload" : "send_payload", {
+        request: {
+          ...(rtt ? { channel: this.rttSettings.inputChannel } : { transport: this.config.transport }),
+          mode,
+          value,
+          lineEnding: rtt ? this.rttSettings.lineEnding : this.serialSettings.lineEnding,
+        },
+      });
+      this.txBytes += count;
+      this.updateTrafficStats();
+      return count;
+    } finally { this.sendBusy = false; this.updateSendControls(); }
+  }
+
+  private appendSentText(text: string, rtt: boolean): void {
+    if (rtt) this.appendRttText(text);
+    else this.appendTerminal(text);
   }
 
   private txPreview(mode: PayloadMode, value: string): string {
     return mode === "hex" ? value.trim().toUpperCase() : value;
+  }
+
+  private clearTerminalDisplay(): void {
+    this.terminalText = "";
+    this.pausedText = "";
+    this.terminalPendingText = "";
+    this.terminalNeedsFullRender = true;
+    this.terminalAnsi.reset();
+    if (this.terminalRenderTimer !== undefined) {
+      window.cancelAnimationFrame(this.terminalRenderTimer);
+      this.terminalRenderTimer = undefined;
+    }
+    this.updateTerminal();
+    this.updatePauseBanner();
   }
 
   private toggleReceivePause(): void {
@@ -1325,22 +2235,20 @@ class HushApp {
       output.append(placeholder);
       this.terminalPendingText = "";
       this.terminalNeedsFullRender = false;
-      this.terminalTextNode = null;
+      this.terminalAnsi.reset();
     } else if (this.terminalNeedsFullRender) {
-      output.textContent = this.terminalText;
+      output.replaceChildren();
+      this.terminalAnsi.reset();
+      this.terminalAnsi.append(output, this.terminalText);
       this.terminalPendingText = "";
       this.terminalNeedsFullRender = false;
-      this.terminalTextNode = output.firstChild as Text | null;
     } else if (this.terminalPendingText) {
-      if (
-        output.querySelector(".terminal-placeholder") ||
-        !this.terminalTextNode ||
-        this.terminalTextNode.parentNode !== output
-      ) {
-        output.textContent = this.terminalText;
-        this.terminalTextNode = output.firstChild as Text | null;
+      if (output.querySelector(".terminal-placeholder")) {
+        output.replaceChildren();
+        this.terminalAnsi.reset();
+        this.terminalAnsi.append(output, this.terminalText);
       } else {
-        this.terminalTextNode.appendData(this.terminalPendingText);
+        this.terminalAnsi.append(output, this.terminalPendingText);
       }
       this.terminalPendingText = "";
     }

@@ -1160,6 +1160,10 @@ fn run_session(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    if env::args().nth(1).as_deref() == Some("rtt") {
+        return run_rtt_cli(env::args().collect());
+    }
     let command = match parse_args() {
         Ok(command) => command,
         Err(code) => std::process::exit(code),
@@ -1169,6 +1173,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Session(config) => run_session(config),
         Command::Monitor(config) => Ok(run_monitor(config)?),
         Command::Sessions => Ok(run_sessions()?),
+    }
+}
+
+#[cfg(unix)]
+fn run_rtt_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use hush::rtt::{self, RttConfig, RttSession};
+    use serde_json::json;
+    let sub = args.get(2).map(String::as_str).unwrap_or("help");
+    let option_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let arg = |flag: &str| -> Option<String> {
+        args[..option_end]
+            .iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1).filter(|_| i + 1 < option_end))
+            .cloned()
+    };
+    let name = || -> Result<String, io::Error> {
+        args.get(3)
+            .filter(|s| !s.starts_with('-'))
+            .cloned()
+            .or_else(|| arg("--session"))
+            .ok_or_else(|| io::Error::other("RTT session name required"))
+    };
+    match sub {
+        "probes" => println!("{}", serde_json::to_string_pretty(&rtt::list_probes())?),
+        "sessions" => println!("{}", serde_json::to_string_pretty(&rtt::sessions()?)?),
+        "resolve-loan" => {
+            let probe = arg("--probe").ok_or_else(|| io::Error::other("--probe required"))?;
+            let confirm_idle = args[..option_end].iter().any(|a| a == "--confirm-idle");
+            rtt::resolve_loan(&probe, confirm_idle).map_err(io::Error::other)?;
+            println!("probe loan record cleared for {probe}");
+        }
+        "start" => {
+            let session_name = arg("--session").ok_or_else(|| io::Error::other("--session required"))?;
+            let config = RttConfig {
+                session_name,
+                probe: arg("--probe").ok_or_else(|| io::Error::other("--probe required"))?,
+                chip: arg("--chip").ok_or_else(|| io::Error::other("--chip required"))?,
+                target_yaml: arg("--target-yaml").map(PathBuf::from),
+                elf: arg("--elf").map(PathBuf::from),
+                scan_start: arg("--rtt-address").map(|s| parse_address(&s)).transpose()?,
+                auto_scan: args.iter().any(|a| a == "--auto-rtt"),
+                poll_ms: arg("--poll-ms").map(|s| s.parse()).transpose()?.unwrap_or(20),
+                protocol: arg("--protocol").unwrap_or_else(|| "swd".into()),
+                speed_khz: arg("--speed").map(|s| s.parse()).transpose()?.unwrap_or(1000),
+                allow_borrow: !args.iter().any(|a| a == "--deny-borrow"),
+            };
+            let session = RttSession::start(config).map_err(io::Error::other)?;
+            eprintln!("RTT session: {}", session.status().socket_path);
+            let mut seq = 0;
+            loop {
+                let (events, stopped) = session.events_since(seq, Duration::from_secs(1));
+                for event in events {
+                    seq = event.seq;
+                    println!("{}", serde_json::to_string(&event)?);
+                }
+                if stopped { break; }
+            }
+        }
+        "observe" => {
+            let channel = arg("--channel").map(|s| s.parse()).transpose()?;
+            let since = arg("--since").map(|s| s.parse()).transpose()?.unwrap_or(0);
+            rtt::observe(&name()?, channel, since, arg("--instance-id").as_deref())
+                .map_err(io::Error::other)?;
+        }
+        "status" => println!("{}", rtt::request(&name()?, json!({"op":"status"})).map_err(io::Error::other)?),
+        "send" | "write" => {
+            let channel: usize = arg("--channel").ok_or_else(|| io::Error::other("--channel required; select a down channel from rtt status"))?.parse()?;
+            let bytes = match (arg("--text"), arg("--hex")) {
+                (Some(text), None) => {
+                    let ending = match arg("--newline").as_deref().unwrap_or("lf") {
+                        "lf" => hush::LineEnding::Lf,
+                        "cr" => hush::LineEnding::Cr,
+                        "crlf" => hush::LineEnding::Crlf,
+                        "none" => hush::LineEnding::None,
+                        _ => return Err(io::Error::other("--newline must be lf, cr, crlf or none").into()),
+                    };
+                    hush::encode_payload(hush::PayloadMode::Text, &text, ending)?
+                }
+                (None, Some(hex)) => hush::parse_hex(&hex)?,
+                _ => return Err(io::Error::other("Specify exactly one of --text or --hex").into()),
+            };
+            if bytes.is_empty() || bytes.len() > 16_384 {
+                return Err(io::Error::other("RTT payload must contain 1 to 16384 bytes").into());
+            }
+            let result = rtt::request(&name()?, json!({"op":"write","channel":channel,"dataBase64":STANDARD.encode(bytes),"instanceId":arg("--instance-id")})).map_err(io::Error::other)?;
+            println!("{}", result);
+        }
+        "acquire" => println!("{}", rtt::request(&name()?, json!({
+            "op":"acquire", "owner":arg("--owner").unwrap_or_else(|| "agent".into()),
+            "reason":arg("--reason").unwrap_or_else(|| "inspect".into()),
+            "requestId":arg("--request-id")
+        })).map_err(io::Error::other)?),
+        "release" => println!("{}", rtt::request(&name()?, json!({
+            "op":"release", "lease":arg("--lease").ok_or_else(|| io::Error::other("--lease required"))?,
+            "outcome":arg("--outcome").unwrap_or_else(|| "success".into()),
+            "nextElf":arg("--next-elf")
+        })).map_err(io::Error::other)?),
+        "exec" => {
+            let session_name = name()?;
+            let command_at = args.iter().position(|a| a == "--")
+                .ok_or_else(|| io::Error::other("use -- before the external command"))?;
+            let program = args.get(command_at + 1).ok_or_else(|| io::Error::other("command required"))?;
+            let reason = arg("--reason").unwrap_or_else(|| "inspect".into());
+            let loan = rtt::request(&session_name, json!({
+                "op":"acquire", "owner":arg("--owner").unwrap_or_else(|| "agent".into()), "reason":reason
+            })).map_err(io::Error::other)?;
+            let token = loan["lease"].as_str().ok_or_else(|| io::Error::other("missing lease token"))?;
+            let result = std::process::Command::new(program).args(&args[command_at+2..]).status();
+            let success = result.as_ref().is_ok_and(|s| s.success());
+            let released = rtt::request(&session_name, json!({
+                "op":"release", "lease":token, "outcome":if success {"success"} else {"failed"},
+                "nextElf":if success {arg("--next-elf")} else {None}
+            }));
+            if let Err(e) = released { return Err(io::Error::other(format!("probe not returned: {e}")).into()); }
+            let status = result?;
+            if !status.success() { std::process::exit(status.code().unwrap_or(1)); }
+        }
+        _ => eprintln!("Usage: hush rtt probes|sessions|start|observe|status|send|acquire|release|exec|resolve-loan\n\
+            start: --session NAME --probe VID:PID:SERIAL --chip CHIP [--target-yaml FILE] [--elf FILE|--rtt-address HEX] [--speed KHZ]\n\
+            observe: SESSION [--channel N] [--since SEQ] [--instance-id ID]\n\
+            send: SESSION --channel N (--text TEXT [--newline lf|cr|crlf|none] | --hex HEX) [--instance-id ID]\n\
+            acquire: SESSION --owner NAME --reason inspect|flash [--request-id ID]\n\
+            release: SESSION --lease TOKEN [--outcome success|failed] [--next-elf FILE]\n\
+            exec: SESSION --owner NAME --reason inspect|flash [--next-elf FILE] -- COMMAND ARGS...\n\
+            resolve-loan: --probe VID:PID:SERIAL --confirm-idle"),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn parse_address(value: &str) -> Result<u64, std::num::ParseIntError> {
+    if let Some(hex) = value.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16)
+    } else {
+        value.parse()
     }
 }
 

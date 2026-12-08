@@ -10,8 +10,90 @@ type shell commands. The console can briefly stop the log stream at a prompt,
 let you type a command, flush the paused logs first, and then send your command
 to the device.
 
-The repository also contains a macOS-first Tauri GUI with a UART / USB HID receive terminal,
-manual send bar, and an SSCOM-style editable command bank.
+The repository also contains a macOS-first Tauri GUI with UART, USB HID, and
+RTT console modes. The receive terminal and manual send bar stay visible;
+the editable command bank opens on demand.
+
+## Shared RTT
+
+Choose **RTT** beside UART and USB HID, then open **Configure RTT** when a
+connection needs setup. Select a probe, chip, and matching ELF (or an explicit
+RTT control block address), then connect. The small configuration window closes
+after a successful connection; RTT output fills the console. Hush owns the probe once and
+shares the same read-only event stream with local Agents. UART and HID can stay
+connected while you switch modes; RTT capture continues in the background.
+Channel 0 is selected by default; other RTT up
+channels appear when the target advertises them. Raw bytes are saved per channel
+under the private `/tmp/hush-rtt-UID/` directory.
+
+Scrolling RTT output upward pauses the display while capture, raw logging, and
+Agent observation continue. Scroll back to the bottom or click **Resume display**
+to show buffered output. **Pause display** stays paused until manually resumed;
+**Pause capture** controls the probe separately. **Clear** removes displayed and
+buffered text without changing raw logs. Display buffers retain the latest
+150,000 characters. These controls also apply to Aria RTT.
+
+The RTT console also provides shell input and the **Commands** sidebar, including
+Aria RTT. Select an advertised **Down** channel and a line ending (LF by default).
+Enter sends a command; empty Enter sends only the line ending. Manual input keeps
+the same ↑/↓ history as UART/HID; preset Text and HEX sends use the selected RTT
+down channel. Display pause does not block input. Capture must be live; input is
+disabled during probe loans or when the target exposes no down channel. The
+firmware must consume that channel as a shell. Sends confirm bytes written to RTT,
+not command execution; partial failures report progress and are never retried
+automatically.
+
+An Agent can observe a GUI-owned session without opening the probe:
+
+```bash
+hush rtt sessions
+hush rtt status dut-rtt
+hush rtt observe dut-rtt --channel 0
+```
+
+AI can also send through the same GUI-owned RTT session; no second probe is opened:
+
+```bash
+hush rtt status aria-rtt
+hush rtt observe aria-rtt --channel 0
+hush rtt send aria-rtt --channel 0 --text "help" --newline lf
+hush rtt send aria-rtt --channel 0 --hex "68 65 6c 70 0a"
+```
+
+Use the session name shown in RTT settings and a down channel advertised by
+`status`. Send returns JSON with `written`, `channel`, and `instanceId`; failures
+exit nonzero. Optional `--instance-id` rejects writes to a replaced session.
+AI sends are visible in the GUI and shared observation events. Observation stays
+read-only; sending is an explicit operation. To add RTT commands while preserving
+an older local UART CLI (including its pacing options), run `cargo build --release
+--locked` then `python3 scripts/install-local-rtt-cli.py`.
+
+`observe` writes newline-delimited JSON events; RTT payload bytes are base64 in
+`dataBase64`. A CLI-owned session uses the same API:
+
+```bash
+hush rtt probes
+hush rtt start --session dut-rtt --probe VID:PID:SERIAL --chip CHIP --elf firmware.elf
+```
+
+With **Allow local Agent probe loans** enabled in the GUI, wrap a command that
+needs exclusive probe access:
+
+```bash
+hush rtt exec dut-rtt --owner agent --reason inspect -- probe-rs info --chip CHIP --probe VID:PID:SERIAL
+hush rtt exec dut-rtt --owner agent --reason flash --next-elf new-firmware.elf -- probe-rs download --verify --chip CHIP --probe VID:PID:SERIAL new-firmware.elf
+```
+
+Hush stops RTT and closes its probe handle before the external command starts.
+It resumes after an inspection command finishes. For flashing, Hush requires a
+successful command and a valid new ELF before reconnecting. Otherwise it stays
+in `needsImage`; supply the verified ELF in the GUI before resuming. The RTT
+session remains visible to observers while the probe is borrowed.
+
+If Hush exits while a probe is borrowed, the private loan record blocks a new
+RTT session. After checking that the external command or debug server has fully
+ended, clear that record explicitly with
+`hush rtt resolve-loan --probe VID:PID:SERIAL --confirm-idle`.
 
 ## macOS GUI
 
@@ -31,6 +113,14 @@ Build a local macOS application bundle:
 npm run tauri build -- --bundles app
 open src-tauri/target/release/bundle/macos/Hush.app
 ```
+
+The installed GUI version is shown beside Hush in the top toolbar. The app
+reads its bundled version at startup, so this label identifies the running app.
+
+In the command input, **↑ / ↓** recalls older / newer successfully sent manual
+commands. Moving past the newest entry restores your unsent draft. The GUI keeps
+the latest 1000 entries across app restarts in its local WebView storage; this
+history is separate from CLI history. Failed sends are not added.
 
 The development bundle is ad-hoc signed. External distribution still requires
 an Apple Developer signature and notarization.
@@ -71,12 +161,21 @@ slot in HID mode; the remaining DSP commands share the same editable slots.
 
 The receive stream is forwarded every few milliseconds and appended on the
 next display frame, matching the continuous feel of the CLI without rebuilding
-the entire terminal DOM. Raw UART bytes are written to `/tmp/hush-gui-*.log`;
+the entire terminal DOM. The GUI renders ANSI SGR colours from UART, HID, and
+RTT output, including 16-colour, 256-colour, and true-colour sequences. Raw
+UART bytes are written to `/tmp/hush-gui-*.log`;
 raw HID input reports are written to `/tmp/hush-gui-hid-*.log`.
 Pausing or clearing the display does not modify either log.
 
 Only one program can own a serial device. Close any CLI terminal that already
 has the port open before connecting the GUI.
+
+UART receive output offers **Text / Hex** in the receive header. Hex shows the
+original bytes as uppercase pairs, with up to 16 bytes per line, including NUL,
+control bytes, and invalid UTF-8. Switching format clears displayed and buffered
+text and applies to newly received data; raw logging and the connection continue.
+The selection persists across restarts. Manual and preset commands keep their
+existing text/HEX send modes. This also applies to Aria UART.
 
 Scrolling the receive view away from the bottom activates Smart Pause before
 new data can steal the scroll position. Returning to the bottom resumes only a
@@ -295,3 +394,32 @@ Windows uses native console modes and AF_UNIX sockets via uds_windows (Windows
 Build with the pinned Rust 1.98.1 and install using `scripts/windows/install.ps1`.
 See [validation](docs/verification/windows-console/README.md). Windows Tauri GUI
 packaging is outside this CLI change.
+
+
+### Aria probe connections (GUI 0.5.7)
+
+Select **Aria**, then use the single device picker in the top toolbar to choose
+one physical probe by its serial number and CDC path. The same selection stays
+visible in both **UART** and **RTT** modes; there is no second Probe picker.
+The top refresh button rescans all Aria probes. Hush binds the matching CDC path
+and RTT selector together, and applies the selected UART/RTT pin mode.
+Each mode keeps its own settings; generic UART and RTT profiles remain independent.
+Connect selects probe UART before opening CDC. Aria RTT selects probe SWD before attaching.
+Choosing **UART** immediately selects probe UART; choosing **RTT** immediately selects probe SWD. Hush reads back the result and reports ownership/switch errors; click the same mode again to retry. There is no separate apply button. Startup and list refresh only query status.
+
+Aria mode selection changes the probe pins only. Configure the target board's
+UART/SWD routing separately before RTT. This UI does not send target mux commands,
+flash, reset or resume the CPU. Close the UART/RTT owner before switching; Hush
+checks its probe reservations, outstanding loans and external CDC owners.
+
+RTT configuration offers automatic address discovery, a manual address / ELF
+symbol mode, and a 1–1000 ms idle polling interval. Automatic discovery tries the
+selected ELF symbol first and then RAM regions in the selected target description.
+**Discover address** displays the validated address and its source; Connect can
+perform the same discovery. It requires reachable SWD, an initialized RTT header,
+and an accurate target memory map. Discovery alone does not consume RTT channel
+bytes or change channel modes. Capture retains existing per-channel raw logs and
+Agent observation / loan support.
+
+CLI RTT supports `--auto-rtt` and `--poll-ms N` in addition to `--rtt-address`.
+When an explicit address is supplied, that address takes precedence over ELF.

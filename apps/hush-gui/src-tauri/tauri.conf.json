@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Hush",
-  "version": "0.2.0",
+  "version": "0.5.7",
   "identifier": "com.pawpaw.hush",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -27,7 +27,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
+    "targets": [
+      "app",
+      "dmg"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -36,8 +39,8 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "A UART and USB HID console with reusable command banks.",
-    "longDescription": "Hush is a macOS-first embedded-device console for UART and USB HID sessions with editable Text and HEX command slots.",
+    "shortDescription": "A UART, USB HID, and shared RTT console.",
+    "longDescription": "Hush is a macOS-first embedded-device console for UART, USB HID, and shared RTT sessions with optional editable command banks.",
     "macOS": {
       "minimumSystemVersion": "11.0",
       "signingIdentity": "-"

@@ -1,13 +1,14 @@
 {
   "name": "hush-gui",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.5.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.1"
